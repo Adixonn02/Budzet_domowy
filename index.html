@@ -196,7 +196,7 @@ pre.sql{white-space:pre;overflow:auto;max-width:100%;background:var(--bg);border
 const KEY = 'budzet-domowy-v1';
 const TABS = [['przeglad','Przegląd'],['budzet','Budżet'],['wykresy','Wykresy'],['raport','Raport'],['kalendarz','Kalendarz'],['zobowiazania','Zobowiązania'],['ustawienia','Ustawienia']];
 const WEEKDAYS = ['Pn','Wt','Śr','Cz','Pt','So','Nd'];
-const COLLS = ['incomes','categories','expenses','events','liabilities','photos','items'];
+const COLLS = ['incomes','categories','expenses','events','liabilities','photos','items','transfers'];
 const PALETTE = ['#4e79a7','#f28e2b','#e15759','#76b7b2','#59a14f','#edc948','#b07aa1','#ff9da7','#9c755f','#7f7f7f'];
 const NONE = { id: '__none', name: 'Bez kategorii', icon: '❔', color: '#9aa19d' };
 const DEFAULT_CATS = [
@@ -258,6 +258,7 @@ const defaults = () => ({
   liabilities: [],
   photos: [],
   items: [],
+  transfers: [],
   tombstones: [],
 });
 const withTime = (arr) => (Array.isArray(arr) ? arr : []).map((x) => ({ updatedAt: 0, ...x }));
@@ -278,11 +279,88 @@ function normalize(s) {
     liabilities: withTime(s.liabilities),
     photos: withTime(s.photos),
     items: withTime(s.items),
+    transfers: withTime(s.transfers),
     tombstones: Array.isArray(s.tombstones) ? s.tombstones : [],
   };
 }
 let state = defaults();
 const ui = { month: ymOf(today()), cal: ymOf(today()), catFilter: 'all', report: addYM(ymOf(today()), -1) };
+
+/* ===== Zakres danych: wspólne (z kasy) i osobiste (tylko dla właściciela) ===== */
+// W chmurze są dwa bloki: wspólny (klucz wspólny, widzi go każda osoba) i osobisty każdej osoby
+// (klucz z jej własnego hasła, partner go nie ma). LOCAL to to, czego nie wysyłamy: która osoba
+// jest na tym telefonie i klucz wspólny. Zapisujemy go w zaszyfrowanym bloku na telefonie.
+const SHARED = 'shared';
+let LOCAL = {};  // { role: 'A' | 'B', sk: base64 }, ustawiane po odblokowaniu
+let SK = null;   // klucz wspólnego budżetu (CryptoKey), tylko w pamięci
+const role = () => LOCAL.role || 'A';
+const isPerson = (x) => x === 'A' || x === 'B';
+const newSKString = () => b64(crypto.getRandomValues(new Uint8Array(32)));
+const importSK = (s) => crypto.subtle.importKey('raw', unb64(s), 'AES-GCM', false, ['encrypt', 'decrypt']);
+const clone = (x) => JSON.parse(JSON.stringify(x));
+
+// Zakres rekordu: 'shared' (widzi partner) albo 'A'/'B' (tylko właściciel)
+function scopeOfRec(coll, rec, st = state) {
+  if (coll === 'categories' || coll === 'transfers') return SHARED;
+  if (coll === 'incomes' || coll === 'liabilities') {
+    if (rec.owner === 'half') return SHARED;
+    return isPerson(rec.owner) ? rec.owner : role();
+  }
+  if (coll === 'expenses' || coll === 'events') {
+    if (rec.split === 'half') return SHARED;
+    return isPerson(rec.paidBy) ? rec.paidBy : role();
+  }
+  if (coll === 'photos' || coll === 'items') {
+    const e = st.expenses.find((x) => x.id === rec.expenseId);
+    return e ? scopeOfRec('expenses', e, st) : (rec.scope || SHARED);
+  }
+  return SHARED;
+}
+
+// Ustawia zakres każdego rekordu. Gdy zakres się zmienia (np. wydatek z osobistego przeszedł na wspólny),
+// zostawiamy „nagrobek” w starym zakresie, żeby stara kopia nie wróciła przy synchronizacji.
+// Rekordów drugiej osoby nie trzymamy na tym telefonie, bo nie mamy do nich klucza.
+function stampScopes(st = state) {
+  if (!LOCAL.role) return; // przed wyborem osoby (przy aktualizacji) niczego nie zmieniamy
+  const t = now();
+  const me = role();
+  for (const c of COLLS) {
+    st[c] = st[c].filter((rec) => {
+      const sc = scopeOfRec(c, rec, st);
+      if (sc !== SHARED && sc !== me) return false;
+      if (rec.scope !== sc) {
+        // Zmiana zakresu (przeniesienie rekordu) to nowa edycja. Pierwsze nadanie zakresu nie rusza czasu,
+        // bo mogłoby go zrównać z nagrobkiem tego samego id (np. kategorie po „Wczytaj dane przykładowe”).
+        if (rec.scope) { st.tombstones.push({ c, id: rec.id, at: t, o: rec.scope }); rec.updatedAt = t; }
+        rec.scope = sc;
+      }
+      return true;
+    });
+  }
+}
+
+// Część danych jednego zakresu (wspólnego albo jednej osoby); tyle trafia do jej bloku w chmurze
+function pickScope(st, who) {
+  const out = { schema: 2, names: st.names, namesAt: st.namesAt, tombstones: st.tombstones.filter((t) => (t.o || SHARED) === who) };
+  for (const c of COLLS) out[c] = st[c].filter((r) => r.scope === who);
+  if (who !== SHARED) { out.names = defaults().names; out.namesAt = 0; } // imiona są wspólne
+  return out;
+}
+// Połączenie części wspólnej i osobistej w stan, z którym pracuje aplikacja
+function combineScopes(sh, me) {
+  const out = normalize({ names: sh.names, namesAt: sh.namesAt });
+  for (const c of COLLS) out[c] = [...sh[c], ...me[c]];
+  out.tombstones = [...sh.tombstones, ...me.tombstones];
+  return out;
+}
+// Zapisuje jeden zakres do chmury; wspólny szyfruje klucz wspólny, osobisty – hasło tej osoby
+async function sealDoc(st, remoteDoc, o = { sk: SK, ck: CK, who: role(), salt: vaultSalt() }) {
+  const people = { ...(remoteDoc?.people || {}) };
+  people[o.who] = { salt: o.salt, enc: await sealText(o.ck, JSON.stringify(pickScope(st, o.who))) };
+  return { v: 3, shared: { enc: await sealText(o.sk, JSON.stringify(pickScope(st, SHARED))) }, people };
+}
+const vaultSalt = () => readVault()?.salt;
+const emptyScope = (who) => pickScope(defaults(), who);
 
 /* ===== Szyfrowanie: hasło → klucz AES-GCM, zapisany w IndexedDB jako klucz nieeksportowalny ===== */
 const VAULT_KEY = 'budzet-vault-v1'; // sól i sprawdzenie hasła (bez samego klucza)
@@ -346,14 +424,18 @@ async function unlockWith(password) {
 }
 async function openData() {
   const box = JSON.parse(localStorage.getItem(DATA_KEY) || 'null');
-  state = box ? normalize(JSON.parse(await openText(CK, box))) : defaults();
+  const obj = box ? JSON.parse(await openText(CK, box)) : null;
+  if (obj && obj.s) { state = normalize(obj.s); LOCAL = obj.l || {}; }
+  else { state = obj ? normalize(obj) : defaults(); LOCAL = {}; } // dane sprzed podziału na zakresy
+  SK = LOCAL.sk ? await importSK(LOCAL.sk) : null;
   ready = true;
 }
 
 // Zapisy są szyfrowane i ustawiane w kolejce, żeby nie nakładały się na siebie
 function save() {
   if (!CK) return;
-  const snapshot = JSON.stringify(state);
+  stampScopes();
+  const snapshot = JSON.stringify({ s: state, l: LOCAL });
   saveChain = saveChain
     .then(async () => { localStorage.setItem(DATA_KEY, JSON.stringify(await sealText(CK, snapshot))); })
     .catch(() => toast('Nie udało się zapisać danych w przeglądarce.'));
@@ -370,8 +452,13 @@ function setField(coll, id, patch) {
 }
 function deleteRecord(coll, id) {
   const i = state[coll].findIndex((x) => x.id === id);
-  if (i >= 0) state[coll].splice(i, 1);
-  state.tombstones.push({ c: coll, id, at: now() });
+  let o = SHARED;
+  if (i >= 0) {
+    const rec = state[coll][i];
+    o = rec.scope || scopeOfRec(coll, rec);
+    state[coll].splice(i, 1);
+  }
+  state.tombstones.push({ c: coll, id, at: now(), o });
 }
 function removeItem(coll, id, msg) {
   if (!confirm(msg)) return;
@@ -405,10 +492,10 @@ function mergeDocs(a, b) {
 // Czyści wszystkie dane (zapisując usunięcia), zostawia kategorie domyślne.
 function wipe() {
   const at = now();
-  for (const c of ['incomes', 'expenses', 'events', 'liabilities', 'photos', 'items']) for (const it of state[c]) state.tombstones.push({ c, id: it.id, at });
-  for (const c of state.categories) state.tombstones.push({ c: 'categories', id: c.id, at });
+  for (const c of ['incomes', 'expenses', 'events', 'liabilities', 'photos', 'items', 'transfers']) for (const it of state[c]) state.tombstones.push({ c, id: it.id, at, o: it.scope || SHARED });
+  for (const c of state.categories) state.tombstones.push({ c: 'categories', id: c.id, at, o: SHARED });
   const d = defaults();
-  state.incomes = []; state.expenses = []; state.events = []; state.liabilities = []; state.photos = []; state.items = [];
+  state.incomes = []; state.expenses = []; state.events = []; state.liabilities = []; state.photos = []; state.items = []; state.transfers = [];
   state.categories = d.categories.map((c) => ({ ...c, updatedAt: at + 1 }));
   state.names = d.names; state.namesAt = at + 1;
 }
@@ -418,7 +505,7 @@ const nameOf = (k) => k === 'half' ? 'wspólne' : (state.names[k] ?? '—');
 const catExists = (id) => state.categories.some((c) => c.id === id);
 const catInfo = (id) => state.categories.find((c) => c.id === id) || NONE;
 const catKey = (e) => (catExists(e.categoryId) ? e.categoryId : NONE.id);
-const splitLabel = (s) => s === 'half' ? 'wspólny 50/50' : 'osobisty';
+const splitLabel = (s) => s === 'half' ? 'wspólny (z kasy)' : 'mój (osobisty)';
 
 const incomeOf = (k) => sum(state.incomes.filter((i) => !k || i.owner === k), (i) => i.amount);
 const monthExpenses = (ym) => state.expenses.filter((e) => ymOf(e.date) === ym);
@@ -438,7 +525,9 @@ const installmentsLeft = (l) => Math.max(0, l.installmentsTotal - l.installments
 const activeLiabs = () => state.liabilities.filter((l) => installmentsLeft(l) > 0);
 const monthlyInstallments = () => sum(activeLiabs(), (l) => l.installmentAmount);
 const remainingDebt = () => sum(activeLiabs(), (l) => installmentsLeft(l) * l.installmentAmount);
-const obligationOf = (k) => sum(activeLiabs(), (l) => l.owner === k ? l.installmentAmount : l.owner === 'half' ? l.installmentAmount / 2 : 0);
+// Wspólne raty płaci się z kasy, więc obciążają one tylko kasę, a nie osobisty budżet
+const obligationOf = (k) => sum(activeLiabs(), (l) => l.owner === k ? l.installmentAmount : 0);
+const sharedInstallments = () => sum(activeLiabs(), (l) => l.owner === 'half' ? l.installmentAmount : 0);
 // paidThrough = miesiąc terminu ostatnio opłaconej raty. Gdy go brak (dane sprzed poprawki), termin liczymy z dzisiejszej daty.
 const nextDue = (l) => {
   if (l.paidThrough) return dueIn(addYM(l.paidThrough, 1), l.dueDay);
@@ -456,15 +545,14 @@ const reserveFor = (e) => {
   if (e.repeat === 'monthly') return ymOf(e.date) === ymOf(today()) ? Number(e.amount) : 0;
   return Number(e.amount) / Math.max(1, monthDiff(today(), e.date));
 };
-const monthlyReserve = () => sum(openEvents().filter((e) => e.date >= today() && monthDiff(today(), e.date) <= 12), reserveFor);
+// Rezerwa na wydarzenia danego zakresu: osobista (role()) albo wspólna (SHARED)
+const monthlyReserve = (who = role()) => sum(openEvents().filter((e) => scopeOfRec('events', e) === who && e.date >= today() && monthDiff(today(), e.date) <= 12), reserveFor);
 
-function settlement(ym) {
-  const shared = monthExpenses(ym).filter((e) => e.split === 'half');
-  const total = sum(shared, (e) => e.amount);
-  const paidA = sum(shared.filter((e) => e.paidBy === 'A'), (e) => e.amount);
-  const paidB = sum(shared.filter((e) => e.paidBy === 'B'), (e) => e.amount);
-  return { total, paidA, paidB, net: paidA - total / 2 }; // net > 0: B oddaje A
-}
+// Wspólna kasa: wpłaty obu osób minus wspólne wydatki. Saldo liczy się od początku, a liczby miesięczne dla wybranego miesiąca.
+const kasaIn = (ym) => sum(state.transfers.filter((t) => !ym || ymOf(t.date) === ym), (t) => t.amount);
+const kasaInFrom = (who, ym) => sum(state.transfers.filter((t) => t.from === who && (!ym || ymOf(t.date) === ym)), (t) => t.amount);
+const kasaOut = (ym) => sum(state.expenses.filter((e) => e.split === 'half' && (!ym || ymOf(e.date) === ym)), (e) => e.amount);
+const kasaBalance = () => kasaIn() - kasaOut();
 
 // Podpowiedź kategorii: najpierw historia wydatków z podobnymi słowami, potem słowa kluczowe.
 function suggestCategory(text) {
@@ -513,14 +601,15 @@ const catRow = (c, spent) => {
 };
 const catOptions = (selected) => `<option value="" ${catExists(selected) ? '' : 'selected'}>❔ Bez kategorii</option>` +
   state.categories.map((c) => `<option value="${esc(c.id)}" ${c.id === selected ? 'selected' : ''}>${esc(c.icon)} ${esc(c.name)}</option>`).join('');
-const settlementHTML = (st) => {
-  if (!st.total) return empty('Brak wspólnych wydatków w tym miesiącu.');
-  const msg = Math.abs(st.net) < 0.005 ? '✅ Jesteście na zero'
-    : st.net > 0 ? `<b>${esc(nameOf('B'))}</b> oddaje <b>${esc(nameOf('A'))}</b>: <b>${money(st.net)}</b>`
-    : `<b>${esc(nameOf('A'))}</b> oddaje <b>${esc(nameOf('B'))}</b>: <b>${money(-st.net)}</b>`;
-  return `<p>Wspólne wydatki: <b>${money(st.total)}</b> · po ${money(st.total / 2)} na osobę</p>
-    <p class="muted">Zapłacone przez ${esc(nameOf('A'))}: ${money(st.paidA)} · przez ${esc(nameOf('B'))}: ${money(st.paidB)}</p>
-    <p class="settle">${msg}</p>`;
+const kasaHTML = (ym) => `<p>Saldo kasy: <b>${money(kasaBalance())}</b></p>
+  <p class="muted">W tym miesiącu: wpłaty <b>${money(kasaIn(ym))}</b> · wspólne wydatki <b>${money(kasaOut(ym))}</b></p>
+  <p class="muted">Wpłaty w tym miesiącu: ${esc(nameOf('A'))} ${money(kasaInFrom('A', ym))} · ${esc(nameOf('B'))} ${money(kasaInFrom('B', ym))}</p>`;
+const transfersHTML = (ym) => {
+  const list = state.transfers.filter((t) => ymOf(t.date) === ym).sort((a, b) => b.date.localeCompare(a.date));
+  return list.map((t) => `<div class="row">
+      <div class="grow"><b>${esc(nameOf(t.from))} → wspólna kasa</b><small class="muted">${fmtDate(t.date)}${t.note ? ` · ${esc(t.note)}` : ''}</small></div>
+      <div class="right"><b>${money(t.amount)}</b><div class="icons"><button class="ghost small danger" data-action="delTransfer" data-id="${t.id}">Usuń</button></div></div>
+    </div>`).join('');
 };
 const liabCard = (l) => {
   const active = installmentsLeft(l) > 0;
@@ -724,31 +813,37 @@ function viewReport() {
 
 /* ===== Widoki ===== */
 function viewDashboard() {
-  const ym = ui.month;
-  const income = incomeOf(), debts = monthlyInstallments(), limits = sum(state.categories, (c) => c.limit);
-  const reserve = monthlyReserve(), free = income - debts - limits - reserve;
+  const ym = ui.month, me = role();
+  const income = incomeOf(), debts = obligationOf(me), paidToKasa = kasaInFrom(me, ym);
+  const mine = monthExpenses(ym).filter((e) => scopeOfRec('expenses', e) === me);
+  const personal = sum(mine, (e) => e.amount);
+  const reserve = monthlyReserve(me), sharedReserve = monthlyReserve(SHARED);
+  const free = income - paidToKasa - personal - debts - reserve;
   const list = monthExpenses(ym), map = groupTotals(list);
-  const spent = sum(list, (e) => e.amount), st = settlement(ym);
+  const spent = sum(list, (e) => e.amount);
   const rows = [...state.categories, ...(map[NONE.id] ? [NONE] : [])];
   return `
     ${upcomingCard()}
     ${reportCard()}
     ${monthNav(ym, 'month')}
     <section class="stats">
-      <div class="stat hero ${free < 0 ? 'neg' : ''}"><span>Do dyspozycji po opłatach i odkładaniu</span><b>${money(free)}</b><small>dochody − raty − limity − rezerwa na wydarzenia</small></div>
-      ${stat('Dochody', money(income), `${nameOf('A')}: ${money(incomeOf('A'))} · ${nameOf('B')}: ${money(incomeOf('B'))}`)}
-      ${stat('Raty i zobowiązania', money(debts), `${nameOf('A')}: ${money(obligationOf('A'))} · ${nameOf('B')}: ${money(obligationOf('B'))}`)}
-      ${stat('Limity wydatków', money(limits), 'plan miesięcznych wydatków')}
-      ${stat('Rezerwa na wydarzenia', money(reserve), 'miesięcznie na najbliższe wydarzenia')}
-      ${stat(`Wydano – ${ymLabel(ym)}`, money(spent), limits ? `z limitów: ${money(limits)}` : 'ustaw limity w zakładce Budżet')}
+      <div class="stat hero ${free < 0 ? 'neg' : ''}"><span>Do dyspozycji – tylko Twoje pieniądze</span><b>${money(free)}</b><small>twoje dochody − wpłaty do kasy − twoje wydatki − twoje raty − rezerwa na twoje wydarzenia</small></div>
+      ${stat('Twoje dochody', money(income), 'prywatne – partner ich nie widzi')}
+      ${stat('Twoje wydatki', money(personal), `w tym miesiącu · wpłaty do kasy: ${money(paidToKasa)}`)}
+      ${stat('Twoje raty', money(debts), 'miesięcznie')}
+      ${stat('Rezerwa na wydarzenia', money(reserve), 'twoje wydarzenia · miesięcznie')}
+      ${stat('Wspólna kasa', money(kasaBalance()), `rezerwa wspólna: ${money(sharedReserve)}`)}
     </section>
     <section class="card">
-      <h2>Budżet – ${esc(ymLabel(ym))}</h2>
+      <h2>Wydatki wspólne i moje – ${esc(ymLabel(ym))}</h2>
       ${rows.map((c) => catRow(c, map[c.id] || 0)).join('')}
+      <div class="total"><span>Razem</span><b>${money(spent)}</b></div>
     </section>
     <section class="card">
-      <h2>Rozliczenie wspólnych wydatków</h2>
-      ${settlementHTML(st)}
+      <h2>Wspólna kasa</h2>
+      ${kasaHTML(ym)}
+      ${transfersHTML(ym)}
+      <div class="actions"><button class="primary small" data-action="addTransfer">Wpłać na wspólną kasę</button></div>
     </section>`;
 }
 
@@ -762,7 +857,7 @@ function viewBudget() {
   const del = (act, id) => `<button class="ghost small danger" data-action="${act}" data-id="${id}">Usuń</button>`;
   const expRow = (e) => `<div class="row">
       <div class="grow"><b>${esc(e.description || catInfo(e.categoryId).name)}</b>
-        <small class="muted">${fmtDate(e.date)} · płatnik: ${esc(nameOf(e.paidBy))} · ${splitLabel(e.split)}${e.eventId && byId(state.events, e.eventId) ? ` · 📅 ${esc(byId(state.events, e.eventId).title)}` : ''}</small>
+        <small class="muted">${fmtDate(e.date)} · ${splitLabel(e.split)}${e.eventId && byId(state.events, e.eventId) ? ` · 📅 ${esc(byId(state.events, e.eventId).title)}` : ''}</small>
         <select class="catpick" data-change="setCat" data-id="${e.id}" aria-label="Kategoria wydatku">${catOptions(e.categoryId)}</select>
       </div>
       <div class="right"><b>${money(e.amount)}</b><div class="icons">${photosButton(e)}${edit('editExp', e.id)}${del('delExp', e.id)}</div></div>
@@ -774,11 +869,9 @@ function viewBudget() {
       ${state.incomes.length ? state.incomes.map((i) => `<div class="row">
           <div class="grow"><b>${esc(i.name)}</b><small class="muted">${esc(nameOf(i.owner))}</small></div>
           <div class="right"><b>${money(i.amount)}</b><div class="icons">${edit('editIncome', i.id)}${del('delIncome', i.id)}</div></div>
-        </div>`).join('') : empty('Dodajcie dochody obojga, a zobaczycie, ile zostaje na życie.')}
+        </div>`).join('') : empty('Dodaj swoje dochody. Partner ich nie widzi, widzi tylko wspólną kasę.')}
       <div class="total">
-        <span>${esc(nameOf('A'))}: <b>${money(incomeOf('A'))}</b></span>
-        <span>${esc(nameOf('B'))}: <b>${money(incomeOf('B'))}</b></span>
-        <span>Razem: <b>${money(incomeOf())}</b></span>
+        <span>Twoje dochody razem: <b>${money(incomeOf())}</b></span>
       </div>
     </section>
     <section class="card">
@@ -897,7 +990,7 @@ function viewLiabilities() {
   const nxt = act[0];
   return `
     <section class="stats">
-      ${stat('Raty miesięcznie', money(monthlyInstallments()), `${nameOf('A')}: ${money(obligationOf('A'))} · ${nameOf('B')}: ${money(obligationOf('B'))}`)}
+      ${stat('Raty miesięcznie', money(monthlyInstallments()), `twoje: ${money(obligationOf(role()))} · wspólne (z kasy): ${money(sharedInstallments())}`)}
       ${stat('Pozostało do spłaty', money(remainingDebt()), `${act.length} aktywnych zobowiązań`)}
       ${stat('Najbliższa rata', nxt ? money(nxt.installmentAmount) : '—', nxt ? `${nxt.name} · ${fmtDate(nextDue(nxt))}` : 'Brak aktywnych rat 🎉')}
     </section>
@@ -936,7 +1029,7 @@ function viewSettings() {
 const VIEWS = { przeglad: viewDashboard, budzet: viewBudget, wykresy: viewCharts, raport: viewReport, kalendarz: viewCalendar, zobowiazania: viewLiabilities, ustawienia: viewSettings };
 
 function render() {
-  if (!ready) { renderGate(); return; }
+  if (!ready || gate === 'upgrade') { renderGate(); return; }
   const hash = location.hash.slice(1);
   const tab = VIEWS[hash] ? hash : 'przeglad';
   $('#nav').innerHTML = TABS.map(([k, l]) => `<a href="#${k}" class="${k === tab ? 'active' : ''}">${l}</a>`).join('');
@@ -990,22 +1083,38 @@ $('#dlgForm').addEventListener('submit', (e) => {
   commit();
 });
 
-const ownerOpts = () => [['A', state.names.A], ['B', state.names.B]];
-const ownerOptsHalf = () => [...ownerOpts(), ['half', 'Wspólne (po połowie)']];
 const catOpts = () => state.categories.map((c) => [c.id, `${c.icon} ${c.name}`]);
-const splitOpts = [['half', 'Wspólny – dzielimy 50/50'], ['self', 'Osobisty – bez rozliczania']];
+// Na tym telefonie można dodać tylko własne pieniądze albo wspólną kasę (partner ma swoje na swoim telefonie)
+const ownerOptsMine = () => [[role(), `${nameOf(role())} – mój osobisty`], ['half', 'Wspólny – z kasy']];
+const splitOpts = [['self', 'Mój – z mojego budżetu'], ['half', 'Wspólny – z wspólnej kasy']];
 const repeatOpts = [['none', 'Jednorazowe'], ['monthly', 'Co miesiąc (np. abonament, czynsz)'], ['yearly', 'Co roku (np. urodziny)']];
 
 function incomeForm(item) {
   openForm({
     title: item ? 'Edytuj dochód' : 'Nowy dochód',
-    values: item ?? { owner: 'A' },
+    values: item ?? {},
     fields: [
-      { name: 'owner', label: 'Kto zarabia', type: 'select', options: ownerOpts(), required: true },
       { name: 'name', label: 'Źródło', type: 'text', placeholder: 'np. wypłata, zlecenia', required: true },
       { name: 'amount', label: 'Kwota miesięcznie (zł)', type: 'number', min: 0, step: '0.01', required: true },
     ],
-    onSave: (v) => saveItem('incomes', item, v),
+    onSave: (v) => saveItem('incomes', item, { ...v, owner: role() }),
+  });
+}
+
+// Wpłata na wspólną kasę: widoczna dla obu, a wpływa na „Do dyspozycji” tylko tej osoby, która wpłaca
+function transferForm() {
+  openForm({
+    title: 'Wpłata na wspólną kasę',
+    values: { date: today() },
+    fields: [
+      { name: 'amount', label: 'Kwota (zł)', type: 'number', min: 0.01, step: '0.01', required: true },
+      { name: 'date', label: 'Data', type: 'date', required: true },
+      { name: 'note', label: 'Notatka (opcjonalnie)', type: 'text', placeholder: 'np. wpłata na grudzień' },
+    ],
+    onSave: (v) => {
+      if (!(Number(v.amount) > 0)) return 'Podaj kwotę większą od zera.';
+      state.transfers.push({ id: uid(), from: role(), amount: Number(v.amount), date: v.date, note: v.note || '', updatedAt: now() });
+    },
   });
 }
 
@@ -1031,15 +1140,14 @@ function expenseForm(item) {
   if (!item) $('#dlg').addEventListener('close', () => { if (!pend.saved) discardPending(pend); }, { once: true });
   openForm({
     title: item ? 'Edytuj wydatek' : 'Nowy wydatek',
-    values: item ?? { date: dflt, paidBy: 'A', split: 'half', categoryId: state.categories[0]?.id ?? '' },
+    values: item ?? { date: dflt, split: 'self', categoryId: state.categories[0]?.id ?? '' },
     fields: [
       { name: 'date', label: 'Data', type: 'date', required: true },
       { name: 'amount', label: 'Kwota (zł)', type: 'number', min: 0.01, step: '0.01', required: true },
       { name: 'description', label: 'Opis (opcjonalnie)', type: 'text', placeholder: 'np. zakupy w Lidlu' },
       { name: 'eventId', label: 'Płatność za wydarzenie z kalendarza (opcjonalnie)', type: 'select', options: [['', '— nie dotyczy —'], ...eventOpts(item)] },
       { name: 'categoryId', label: 'Kategoria', type: 'select', options: [['', '❔ Bez kategorii'], ...catOpts()], required: false },
-      { name: 'paidBy', label: 'Kto zapłacił', type: 'select', options: ownerOpts(), required: true },
-      { name: 'split', label: 'Rozliczenie', type: 'select', options: splitOpts },
+      { name: 'split', label: 'Płacę z', type: 'select', options: splitOpts },
     ],
     onOpen: (form) => {
       // Podpowiedź kategorii: działa, dopóki użytkownik sam nie wybierze kategorii
@@ -1074,6 +1182,7 @@ function expenseForm(item) {
       const newId = v.eventId || undefined;
       const oldId = item?.eventId;
       v.eventId = newId;
+      v.paidBy = role();
       // Zmiana powiązania: stare wydarzenie wraca do planu, nowe zostaje opłacone
       if (oldId && oldId !== newId) { const old = byId(state.events, oldId); if (old) reopenEvent(old); }
       if (newId && newId !== oldId) { const ne = byId(state.events, newId); if (ne) settleEvent(ne); }
@@ -1102,29 +1211,28 @@ function eventOpts(item) {
 function eventForm(item, date) {
   openForm({
     title: item ? 'Edytuj wydarzenie' : 'Nowe wydarzenie',
-    values: item ?? { date: date || today(), paidBy: 'A', split: 'half', repeat: 'none', categoryId: state.categories.find((c) => c.id === 'c-prezenty')?.id ?? state.categories[0]?.id ?? '' },
+    values: item ?? { date: date || today(), split: 'self', repeat: 'none', categoryId: state.categories.find((c) => c.id === 'c-prezenty')?.id ?? state.categories[0]?.id ?? '' },
     fields: [
       { name: 'title', label: 'Wydarzenie', type: 'text', placeholder: 'np. Prezent urodzinowy dla taty', required: true },
       { name: 'date', label: 'Data', type: 'date', required: true },
       { name: 'amount', label: 'Szacowany koszt (zł)', type: 'number', min: 0.01, step: '0.01', required: true },
       { name: 'categoryId', label: 'Kategoria', type: 'select', options: [['', '❔ Bez kategorii'], ...catOpts()] },
       { name: 'repeat', label: 'Powtarzanie', type: 'select', options: repeatOpts },
-      { name: 'paidBy', label: 'Kto płaci', type: 'select', options: ownerOpts(), required: true },
-      { name: 'split', label: 'Rozliczenie', type: 'select', options: splitOpts },
+      { name: 'split', label: 'Płacę z', type: 'select', options: splitOpts },
       { name: 'note', label: 'Notatka (opcjonalnie)', type: 'textarea' },
     ],
-    onSave: (v) => saveItem('events', item, v),
+    onSave: (v) => saveItem('events', item, { ...v, paidBy: role() }),
   });
 }
 
 function liabForm(item) {
   openForm({
     title: item ? 'Edytuj zobowiązanie' : 'Nowe zobowiązanie',
-    values: item ?? { owner: 'A', installmentsPaid: 0, dueDay: 10 },
+    values: item ?? { owner: role(), installmentsPaid: 0, dueDay: 10 },
     fields: [
       { name: 'name', label: 'Nazwa', type: 'text', placeholder: 'np. Rata za telefon', required: true },
       { name: 'creditor', label: 'Wierzyciel (opcjonalnie)', type: 'text', placeholder: 'np. bank, operator, sklep' },
-      { name: 'owner', label: 'Kto spłaca', type: 'select', options: ownerOptsHalf(), required: true },
+      { name: 'owner', label: 'Kto spłaca', type: 'select', options: ownerOptsMine(), required: true },
       { name: 'installmentAmount', label: 'Kwota raty (zł)', type: 'number', min: 0.01, step: '0.01', required: true },
       { name: 'installmentsTotal', label: 'Liczba rat łącznie', type: 'number', min: 1, step: '1', required: true },
       { name: 'installmentsPaid', label: 'Ile rat już opłacono', type: 'number', min: 0, step: '1', required: true },
@@ -1189,6 +1297,7 @@ function loadDemo() {
   const warn = sync.cfg ? ' Zmiana obejmie też drugi telefon.' : '';
   if (hasData && !confirm(`Dane przykładowe zastąpią obecne dane.${warn} Kontynuować?`)) return;
   wipe();
+  const me = role(); // dane przykładowe to Twój budżet; partner ma swój na swoim telefonie
   const t = today(), ym = ymOf(t), year = t.slice(0, 4), at = now();
   const day = (n) => `${ym}-${pad(n)}`;
   const past = (k, n) => `${addYM(ym, -k)}-${pad(n)}`;
@@ -1196,34 +1305,33 @@ function loadDemo() {
   state.categories.forEach((c) => { c.limit = limits[c.id] ?? 0; c.updatedAt = at + 2; });
   const add = (coll, arr) => arr.forEach((x) => state[coll].push({ id: uid(), updatedAt: at, ...x }));
   add('incomes', [
-    { owner: 'A', name: 'Wypłata', amount: 6500 },
-    { owner: 'B', name: 'Wypłata', amount: 5200 },
-    { owner: 'B', name: 'Dodatkowe zlecenia', amount: 800 },
+    { owner: me, name: 'Wypłata', amount: 6500 },
+    { owner: me, name: 'Dodatkowe zlecenia', amount: 800 },
   ]);
   const exp = [
-    { date: day(2), amount: 2400, categoryId: 'c-czynsz', description: 'Czynsz', paidBy: 'A', split: 'half' },
-    { date: day(3), amount: 312.4, categoryId: 'c-jedzenie', description: 'Zakupy tygodniowe', paidBy: 'B', split: 'half' },
-    { date: day(5), amount: 89.99, categoryId: 'c-telefon', description: 'Internet', paidBy: 'A', split: 'half' },
-    { date: day(6), amount: 120, categoryId: 'c-transport', description: 'Paliwo', paidBy: 'B', split: 'self' },
-    { date: day(9), amount: 45, categoryId: '', description: 'Różne drobiazgi', paidBy: 'A', split: 'self' },
-    { date: day(10), amount: 74, categoryId: 'c-rozrywka', description: 'Kino', paidBy: 'B', split: 'half' },
+    { date: day(2), amount: 2400, categoryId: 'c-czynsz', description: 'Czynsz', paidBy: me, split: 'half' },
+    { date: day(3), amount: 312.4, categoryId: 'c-jedzenie', description: 'Zakupy tygodniowe', paidBy: me, split: 'half' },
+    { date: day(5), amount: 89.99, categoryId: 'c-telefon', description: 'Internet', paidBy: me, split: 'half' },
+    { date: day(6), amount: 120, categoryId: 'c-transport', description: 'Paliwo', paidBy: me, split: 'self' },
+    { date: day(9), amount: 45, categoryId: '', description: 'Różne drobiazgi', paidBy: me, split: 'self' },
+    { date: day(10), amount: 74, categoryId: 'c-rozrywka', description: 'Kino', paidBy: me, split: 'half' },
   ];
   // Historia z poprzednich miesięcy, żeby wykres trendu miał co pokazać
   for (let k = 1; k <= 3; k++) {
-    exp.push({ date: past(k, 2), amount: 2400, categoryId: 'c-czynsz', description: 'Czynsz', paidBy: 'A', split: 'half' });
-    exp.push({ date: past(k, 4), amount: 980 + k * 40, categoryId: 'c-jedzenie', description: 'Zakupy tygodniowe', paidBy: 'B', split: 'half' });
-    exp.push({ date: past(k, 12), amount: 260 - k * 20, categoryId: 'c-transport', description: 'Paliwo', paidBy: 'A', split: 'self' });
+    exp.push({ date: past(k, 2), amount: 2400, categoryId: 'c-czynsz', description: 'Czynsz', paidBy: me, split: 'half' });
+    exp.push({ date: past(k, 4), amount: 980 + k * 40, categoryId: 'c-jedzenie', description: 'Zakupy tygodniowe', paidBy: me, split: 'half' });
+    exp.push({ date: past(k, 12), amount: 260 - k * 20, categoryId: 'c-transport', description: 'Paliwo', paidBy: me, split: 'self' });
   }
   add('expenses', exp);
   add('events', [
-    { title: 'Urodziny mamy', date: addDays(t, 12), amount: 250, categoryId: 'c-prezenty', repeat: 'yearly', paidBy: 'A', split: 'half', note: '' },
-    { title: 'Prezenty świąteczne', date: `${year}-12-24`, amount: 600, categoryId: 'c-prezenty', repeat: 'none', paidBy: 'A', split: 'half', note: '' },
-    { title: 'Wyjazd wakacyjny – zaliczka', date: addDays(t, 150), amount: 1500, categoryId: 'c-inne', repeat: 'none', paidBy: 'B', split: 'half', note: 'Zaliczka na domek' },
+    { title: 'Urodziny mamy', date: addDays(t, 12), amount: 250, categoryId: 'c-prezenty', repeat: 'yearly', paidBy: me, split: 'half', note: '' },
+    { title: 'Prezenty świąteczne', date: `${year}-12-24`, amount: 600, categoryId: 'c-prezenty', repeat: 'none', paidBy: me, split: 'half', note: '' },
+    { title: 'Wyjazd wakacyjny – zaliczka', date: addDays(t, 150), amount: 1500, categoryId: 'c-inne', repeat: 'none', paidBy: me, split: 'half', note: 'Zaliczka na domek' },
   ]);
   add('liabilities', [
-    { name: 'Rata za telefon', creditor: 'Operator', owner: 'A', installmentAmount: 89.99, installmentsTotal: 24, installmentsPaid: 7, dueDay: 15, note: '' },
+    { name: 'Rata za telefon', creditor: 'Operator', owner: me, installmentAmount: 89.99, installmentsTotal: 24, installmentsPaid: 7, dueDay: 15, note: '' },
     { name: 'Pożyczka na samochód', creditor: 'Bank', owner: 'half', installmentAmount: 612.5, installmentsTotal: 48, installmentsPaid: 20, dueDay: 5, note: '' },
-    { name: 'Laptop na raty', creditor: 'Sklep', owner: 'B', installmentAmount: 165, installmentsTotal: 12, installmentsPaid: 12, dueDay: 20, note: '' },
+    { name: 'Laptop na raty', creditor: 'Sklep', owner: me, installmentAmount: 165, installmentsTotal: 12, installmentsPaid: 12, dueDay: 20, note: '' },
   ]);
   ui.month = ym; ui.cal = ym;
   commit();
@@ -1295,6 +1403,9 @@ const actions = {
   addIncome: () => incomeForm(),
   editIncome: (id) => incomeForm(byId(state.incomes, id)),
   delIncome: (id) => removeItem('incomes', id, 'Usunąć ten dochód?'),
+
+  addTransfer: () => transferForm(),
+  delTransfer: (id) => removeItem('transfers', id, 'Usunąć tę wpłatę z kasy?'),
 
   addCat: () => catForm(),
   editCat: (id) => catForm(byId(state.categories, id)),
@@ -1561,20 +1672,18 @@ function loadSyncCfg() {
   try { return JSON.parse(localStorage.getItem(SYNC_KEY)) || null; } catch { return null; }
 }
 const randomHex = (bytes) => [...crypto.getRandomValues(new Uint8Array(bytes))].map((b) => b.toString(16).padStart(2, '0')).join('');
-// Kod zawiera sól, dzięki której drugi telefon odtworzy ten sam klucz z hasła
-const encodeCode = (cfg) => btoa(JSON.stringify({ url: cfg.url, key: cfg.key, hid: cfg.hid, salt: cfg.salt }));
+// Kod połączenia: adres projektu, klucz i identyfikator budżetu oraz klucz wspólny. Hasła osobistego w nim nie ma.
+const encodeCode = (cfg) => btoa(JSON.stringify({ url: cfg.url, key: cfg.key, hid: cfg.hid, sk: LOCAL.sk }));
 function decodeCode(code) {
   try {
     const o = JSON.parse(atob(code.trim()));
-    return o.url && o.key && o.hid && o.salt && o.hid.length >= 16 ? { url: o.url, key: o.key, hid: o.hid, salt: o.salt } : null;
+    return o.url && o.key && o.hid && o.sk && o.hid.length >= 16 ? { url: o.url, key: o.key, hid: o.hid, sk: o.sk } : null;
   } catch { return null; }
 }
-// W chmurze są tylko zaszyfrowane dane: Supabase widzi { enc: { iv, ct } }
-const sealRemote = async (s) => ({ enc: await sealText(CK, JSON.stringify(s)) });
-async function openRemote(doc) {
-  if (!doc.enc) throw new Error('Dane w chmurze są w starym formacie.');
-  try { return normalize(JSON.parse(await openText(CK, doc.enc))); }
-  catch { throw new Error('Inne hasło niż na drugim telefonie.'); }
+// W chmurze są tylko zaszyfrowane bloki, a Supabase ich nie odczyta
+async function openPart(key, box, msg) {
+  try { return normalize(JSON.parse(await openText(key, box))); }
+  catch { throw new Error(msg); }
 }
 
 // Wywołanie funkcji SQL przez REST API Supabase (bez dodatkowych bibliotek)
@@ -1597,8 +1706,10 @@ function scheduleSync() {
 }
 
 // Pobierz → scal → wyślij. Gdy ktoś zapisał w międzyczasie (konflikt wersji), scalamy jeszcze raz.
+// Każdy telefon scala wspólną część i swoją osobistą część. Cudzej części osobistej nie rusza i nie zna jej treści.
 async function syncNow() {
   if (!sync.cfg || !ready) return;
+  if (!SK || !LOCAL.role) return; // telefon czeka na przeniesienie albo ponowne dołączenie
   if (sync.busy) { sync.again = true; return; }
   sync.busy = true;
   sync.error = '';
@@ -1608,8 +1719,15 @@ async function syncNow() {
     let ok = false;
     for (let i = 0; i < 4 && !ok; i++) {
       const remote = await rpc(sync.cfg, 'budget_pull', { hid: sync.cfg.hid });
-      if (remote.doc) state = mergeDocs(state, await openRemote(remote.doc));
-      const res = await rpc(sync.cfg, 'budget_push', { hid: sync.cfg.hid, base_version: remote.version, new_doc: await sealRemote(state) });
+      if (remote.doc) {
+        if (remote.doc.v !== 3) throw new Error('Budżet jest w starym formacie. Przenieś go na telefonie, który go założył.');
+        const sh = await openPart(SK, remote.doc.shared.enc, 'Ten telefon ma inny klucz wspólny. Dołącz ponownie kodem od partnera.');
+        const slot = remote.doc.people?.[role()];
+        const me = slot ? await openPart(CK, slot.enc, 'Hasło osobiste nie pasuje do zapisanych danych.') : emptyScope(role());
+        stampScopes();
+        state = combineScopes(mergeDocs(pickScope(state, SHARED), sh), mergeDocs(pickScope(state, role()), me));
+      }
+      const res = await rpc(sync.cfg, 'budget_push', { hid: sync.cfg.hid, base_version: remote.version, new_doc: await sealDoc(state, remote.doc) });
       ok = res.ok === true;
     }
     if (!ok) throw new Error('konflikt zapisów, spróbuj ponownie');
@@ -1649,7 +1767,8 @@ function refreshBadge() {
 async function syncCreate() {
   const url = $('#supaUrl').value.trim(), key = $('#supaKey').value.trim();
   if (!/^https:\/\/\S+$/.test(url) || key.length < 20) return toast('Wpisz adres projektu (https://…) i klucz anon.');
-  const cfg = { url, key, hid: randomHex(16), salt: readVault().salt };
+  const cfg = { url, key, hid: randomHex(16) };
+  await ensureLocalKeys();
   toast('Łączenie…');
   try {
     await rpc(cfg, 'budget_pull', { hid: cfg.hid });
@@ -1665,11 +1784,11 @@ async function syncCreate() {
 }
 
 async function syncJoin() {
-  const code = $('#joinCode').value.trim(), pw = $('#joinPw').value;
-  if (!code || pw.length < 8) return toast('Wklej kod i wpisz hasło (min. 8 znaków).');
+  const code = $('#joinCode').value.trim(), pw = $('#joinPw').value, who = $('#joinWho').value;
+  if (!code || pw.length < 8) return toast('Wklej kod i wpisz hasło osobiste (min. 8 znaków).');
   toast('Dołączanie…');
   try {
-    await joinWithCode(code, pw);
+    await joinWithCode(code, pw, who, null);
   } catch (err) {
     return toast(err.message);
   }
@@ -1695,14 +1814,15 @@ function syncSection() {
   if (!sync.cfg) return `
     <section class="card">
       <h2>Synchronizacja między telefonami</h2>
-      <p class="muted">Dane są szyfrowane Waszym hasłem, więc w Supabase widać tylko zaszyfrowany zapis. Potrzebujesz darmowego projektu w Supabase (instrukcja poniżej). Bez tego aplikacja działa lokalnie.</p>
+      <p class="muted">Wspólna kasa i wspólne wydatki są widoczne dla obu. Twoje dane osobiste szyfruje Twoje hasło, więc partner ich nie odczyta. Potrzebujesz darmowego projektu w Supabase (instrukcja poniżej). Bez tego aplikacja działa lokalnie.</p>
       <h3>Utwórz wspólny budżet (pierwszy telefon)</h3>
       <label class="field"><span>Adres projektu Supabase (Project URL)</span><input id="supaUrl" placeholder="https://xxxx.supabase.co"></label>
       <label class="field"><span>Klucz anon (public)</span><input id="supaKey" placeholder="eyJhbGciOi…"></label>
       <div class="actions"><button class="primary" data-action="syncCreate">Utwórz</button></div>
       <h3>Dołącz do budżetu partnera (drugi telefon)</h3>
       <label class="field"><span>Kod połączenia</span><textarea id="joinCode" rows="2" placeholder="kod z pierwszego telefonu"></textarea></label>
-      <label class="field"><span>Hasło do danych (takie samo jak u partnera)</span><input id="joinPw" type="password" autocomplete="current-password"></label>
+      <label class="field"><span>Kim jesteś?</span><select id="joinWho"><option value="A">Osoba 1</option><option value="B">Osoba 2</option></select></label>
+      <label class="field"><span>Twoje hasło osobiste (inne niż hasło partnera)</span><input id="joinPw" type="password" autocomplete="new-password"></label>
       <div class="actions"><button class="primary" data-action="syncJoin">Dołącz</button></div>
       <details>
         <summary>Jak przygotować Supabase (ok. 5 minut, za darmo)</summary>
@@ -1720,7 +1840,8 @@ function syncSection() {
     <section class="card">
       <h2>Synchronizacja</h2>
       <p>${esc(syncBadgeText())}</p>
-      <label class="field"><span>Kod połączenia dla partnera (nie udostępniaj publicznie)</span><textarea id="code" rows="2" readonly>${esc(encodeCode(sync.cfg))}</textarea></label>
+      <p class="muted">Ten telefon: <b>${esc(nameOf(role()))}</b>. Wspólna kasa widoczna dla obu, Twój budżet osobisty tylko dla Ciebie.</p>
+      <label class="field"><span>Kod połączenia dla partnera (nie udostępniaj publicznie: daje dostęp do wspólnej kasy)</span><textarea id="code" rows="2" readonly>${esc(encodeCode(sync.cfg))}</textarea></label>
       <div class="actions">
         <button class="primary" data-action="syncRun">Synchronizuj teraz</button>
         <button class="ghost" data-action="copyCode">Kopiuj kod</button>
@@ -1731,6 +1852,8 @@ function syncSection() {
 
 /* ===== Ekran startowy: ustawienie hasła, dołączanie, odblokowanie ===== */
 const pwField = (name, label, auto, minLen) => `<label class="field"><span>${esc(label)}</span><input type="password" name="${name}" required autocomplete="${auto}"${minLen ? ` minlength="${minLen}"` : ''}></label>`;
+// Która osoba jest na tym telefonie (w tym miejscu nazwy z danych jeszcze nie ma, więc są domyślne)
+const whoField = () => `<label class="field"><span>Kim jesteś?</span><select name="who"><option value="A">Osoba 1</option><option value="B">Osoba 2</option></select></label>`;
 
 function renderGate() {
   $('#nav').innerHTML = '';
@@ -1748,12 +1871,34 @@ function renderGate() {
         <div class="actions"><button class="primary">Odblokuj</button></div>
       </form>
       <p class="center"><button class="ghost small" data-action="gateMode" data-mode="join">Dołączam do budżetu partnera</button></p>`;
+  } else if (gate === 'upgrade') {
+    body = `<h2>🔄 Aktualizacja synchronizacji</h2>
+      <p class="muted">Ten telefon ma budżet z poprzedniej wersji. Wybierz, co robisz.</p>
+      <h3>Ten telefon założył budżet</h3>
+      <p class="muted">Twoje dane osobiste zostają na tym telefonie, a wspólne trafią do nowego bloku w chmurze. Ustaw nowe hasło osobiste. Dotychczasowe hasło zna partner, więc nie może być takie samo.</p>
+      <form data-mode="upgrade-move">
+        ${whoField()}
+        ${pwField('pw', 'Nowe hasło osobiste (min. 8 znaków)', 'new-password', 8)}
+        ${pwField('pw2', 'Powtórz hasło', 'new-password', 8)}
+        <p class="err" hidden></p>
+        <div class="actions"><button class="primary">Przenieś budżet</button></div>
+      </form>
+      <h3>Dołączam ponownie kodem partnera</h3>
+      <p class="muted">Partner przeniósł już budżet. Poproś o nowy kod połączenia z jego telefonu.</p>
+      <form data-mode="upgrade-join">
+        <label class="field"><span>Kod połączenia</span><textarea name="code" rows="2" required></textarea></label>
+        ${whoField()}
+        ${pwField('pw', 'Twoje hasło osobiste (min. 8 znaków)', 'new-password', 8)}
+        <p class="err" hidden></p>
+        <div class="actions"><button class="primary">Dołącz ponownie</button></div>
+      </form>`;
   } else if (gate === 'join') {
     body = `<h2>🔗 Dołącz do budżetu partnera</h2>
-      <p class="muted">Wklej kod połączenia od partnera i wpisz wspólne hasło. Musi być takie samo jak na jego telefonie.</p>
+      <p class="muted">Wklej kod połączenia od partnera, wybierz, kim jesteś, i ustaw swoje hasło osobiste. Musi być inne niż hasło partnera.</p>
       <form id="gateForm" data-mode="join">
         <label class="field"><span>Kod połączenia</span><textarea name="code" rows="2" required></textarea></label>
-        ${pwField('pw', 'Hasło do danych', 'current-password')}
+        ${whoField()}
+        ${pwField('pw', 'Twoje hasło osobiste (min. 8 znaków)', 'new-password', 8)}
         <p class="err" hidden></p>
         <div class="actions"><button class="primary">Dołącz</button></div>
       </form>
@@ -1778,43 +1923,115 @@ async function setupNew(pw) {
   await createVault(await deriveKey(pw, salt), salt);
   const legacy = localStorage.getItem(LEGACY_KEY);
   state = legacy ? normalize(JSON.parse(legacy)) : defaults();
+  LOCAL = { role: 'A', sk: newSKString() };
+  if (legacy) adoptOthers(state, 'A');
+  SK = await importSK(LOCAL.sk);
   ready = true;
   save();
   await saveChain;
   if (legacy) localStorage.removeItem(LEGACY_KEY);
 }
 
-// Dołączenie do budżetu partnera: hasło sprawdzamy na danych z chmury, zanim zapiszemy klucz
-async function joinWithCode(code, pw) {
+// Dołączenie do budżetu: klucz wspólny z kodu, a osobisty z hasła tej osoby (sprawdzamy je na danych z chmury).
+// prev to stan z tego telefonu (przy ponownym dołączeniu po aktualizacji), żeby nie zgubić danych tej osoby.
+async function joinWithCode(code, pw, who, prev) {
   const cfg = decodeCode(code);
   if (!cfg) throw new Error('Ten kod połączenia nie wygląda poprawnie.');
-  const salt = unb64(cfg.salt);
-  const key = await deriveKey(pw, salt);
+  const sk = await importSK(cfg.sk).catch(() => { throw new Error('Ten kod połączenia nie wygląda poprawnie.'); });
   const remote = await rpc(cfg, 'budget_pull', { hid: cfg.hid });
-  let remoteState = null;
-  if (remote.doc) {
-    if (!remote.doc.enc) throw new Error('Dane w chmurze są w starym formacie.');
-    try { remoteState = normalize(JSON.parse(await openText(key, remote.doc.enc))); }
-    catch { throw new Error('Hasło nie pasuje do tego budżetu. Sprawdź je u partnera.'); }
+  if (!remote.doc) throw new Error('Nie ma takiego budżetu w chmurze. Sprawdź kod.');
+  if (remote.doc.v !== 3) throw new Error('Ten budżet nie jest jeszcze w nowym formacie. Najpierw przenieś go na telefonie, który go założył.');
+  const shared = await openPart(sk, remote.doc.shared.enc, 'Ten kod nie pasuje do tego budżetu. Skopiuj go ponownie od partnera.');
+  const slot = remote.doc.people?.[who] || null;
+  const salt = slot ? unb64(slot.salt) : crypto.getRandomValues(new Uint8Array(16));
+  const ck = await deriveKey(pw, salt);
+  const mine = slot ? await openPart(ck, slot.enc, `Hasło nie pasuje do: ${shared.names[who]}. Wpisz hasło osobiste tej osoby.`) : null;
+  const legacy = !prev ? localStorage.getItem(LEGACY_KEY) : null;
+  const base = prev || (legacy ? normalize(JSON.parse(legacy)) : null);
+  const next = { role: who, sk: cfg.sk };
+  let local = null;
+  if (base) {
+    const keep = LOCAL;
+    LOCAL = next;
+    local = clone(base);
+    stampScopes(local);
+    LOCAL = keep;
   }
-  await createVault(key, salt);
-  const legacy = localStorage.getItem(LEGACY_KEY);
-  if (!ready) state = defaults();
-  if (legacy) state = mergeDocs(state, normalize(JSON.parse(legacy)));
-  if (remoteState) state = mergeDocs(state, remoteState);
+  const sharedPart = local ? mergeDocs(pickScope(local, SHARED), shared) : shared;
+  const minePart = mine ? (local ? mergeDocs(pickScope(local, who), mine) : mine) : (local ? pickScope(local, who) : emptyScope(who));
+  await createVault(ck, salt);
+  LOCAL = next;
+  SK = sk;
+  state = combineScopes(sharedPart, minePart);
   ready = true;
-  sync.cfg = cfg;
+  gate = null;
+  sync.cfg = { url: cfg.url, key: cfg.key, hid: cfg.hid };
   sync.error = '';
-  localStorage.setItem(SYNC_KEY, JSON.stringify(cfg));
+  localStorage.setItem(SYNC_KEY, JSON.stringify(sync.cfg));
   save();
   await saveChain;
   if (legacy) localStorage.removeItem(LEGACY_KEY);
+}
+
+// Aktualizacja: telefon, który założył budżet w poprzedniej wersji, przenosi go do nowego formatu.
+// Nowe hasło osobiste jest potrzebne, bo dotychczasowe zna partner. Dane drugiej osoby zostają na jej telefonie.
+async function migrateHere(who, pw) {
+  const remote = await rpc(sync.cfg, 'budget_pull', { hid: sync.cfg.hid });
+  if (remote.doc && remote.doc.v === 3) throw new Error('Budżet został już przeniesiony. Dołącz do niego ponownie kodem od partnera.');
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const ck = await deriveKey(pw, salt);
+  const sk = newSKString();
+  const next = { role: who, sk };
+  const keep = LOCAL;
+  LOCAL = next;
+  const scoped = clone(state);
+  stampScopes(scoped);
+  const doc = await sealDoc(scoped, null, { sk: await importSK(sk), ck, who, salt: b64(salt) });
+  LOCAL = keep;
+  const res = await rpc(sync.cfg, 'budget_push', { hid: sync.cfg.hid, base_version: remote.version, new_doc: doc });
+  if (res.ok !== true) throw new Error('Ktoś zapisał w międzyczasie. Spróbuj ponownie.');
+  // Zapis w chmurze się udał – dopiero teraz przełączamy ten telefon na nowe klucze
+  await createVault(ck, salt);
+  LOCAL = next;
+  SK = await importSK(sk);
+  state = scoped;
+  ready = true;
+  gate = null;
+  save();
+  await saveChain;
+}
+
+// Telefon bez klucza wspólnego (np. dane sprzed podziału) dostaje osobę i klucz.
+// Wpisy drugiej osoby z danych sprzed podziału stają się wspólne, bo nie ma już jak przenieść ich na jej telefon.
+async function ensureLocalKeys() {
+  if (LOCAL.sk) return;
+  if (!LOCAL.role) adoptOthers(state, 'A');
+  LOCAL = { role: LOCAL.role || 'A', sk: newSKString() };
+  SK = await importSK(LOCAL.sk);
+  save();
+  await saveChain;
+}
+function adoptOthers(st, me) {
+  const other = me === 'A' ? 'B' : 'A';
+  const t = now();
+  for (const c of ['expenses', 'events']) for (const x of st[c]) if (x.split !== 'half' && x.paidBy === other) { x.split = 'half'; x.updatedAt = t; }
+  for (const l of st.liabilities) if (l.owner === other) { l.owner = 'half'; l.updatedAt = t; }
+  for (const i of st.incomes) if (i.owner === other) { i.owner = 'half'; i.updatedAt = t; }
+}
+
+// Po odblokowaniu: telefon ze starą synchronizacją przechodzi aktualizację, a bez kluczy dostaje je od razu
+async function afterUnlock() {
+  gate = null;
+  if (sync.cfg && !LOCAL.sk) gate = 'upgrade';
+  else await ensureLocalKeys();
 }
 
 async function lockApp() {
   if (!confirm('Zablokować aplikację na tym telefonie? Przy następnym otwarciu trzeba będzie podać hasło.')) return;
   await idbDelKey();
   CK = null;
+  SK = null;
+  LOCAL = {};
   forgetPhotoUrls();
   ready = false;
   state = defaults();
@@ -1844,7 +2061,7 @@ function askSecret(title, withConfirm) {
 
 document.addEventListener('submit', async (e) => {
   const form = e.target;
-  if (form.id !== 'gateForm') return;
+  if (!form.dataset.mode) return; // formularze bramki mają tryb; okno formularzy nie
   e.preventDefault();
   if (!form.reportValidity()) return;
   const f = form.elements;
@@ -1852,17 +2069,25 @@ document.addEventListener('submit', async (e) => {
   const fail = (m) => { err.textContent = m; err.hidden = false; };
   err.hidden = true;
   try {
-    if (form.dataset.mode === 'setup') {
+    const mode = form.dataset.mode;
+    if (mode === 'setup') {
       if (f.pw.value !== f.pw2.value) return fail('Hasła różnią się.');
       await setupNew(f.pw.value);
-    } else if (form.dataset.mode === 'join') {
-      await joinWithCode(f.code.value.trim(), f.pw.value);
+    } else if (mode === 'join') {
+      await joinWithCode(f.code.value.trim(), f.pw.value, f.who.value, null);
+    } else if (mode === 'upgrade-move') {
+      if (f.pw.value !== f.pw2.value) return fail('Hasła różnią się.');
+      await migrateHere(f.who.value, f.pw.value);
+      toast('Budżet przeniesiony. Partner musi dołączyć ponownie nowym kodem.');
+    } else if (mode === 'upgrade-join') {
+      await joinWithCode(f.code.value.trim(), f.pw.value, f.who.value, state);
     } else {
       if (!(await unlockWith(f.pw.value))) return fail('Złe hasło.');
       await openData();
+      await afterUnlock();
     }
     render();
-    if (sync.cfg) syncNow();
+    if (sync.cfg && gate !== 'upgrade') syncNow();
   } catch (ex) {
     fail(ex.message || 'Coś poszło nie tak.');
   }
@@ -1884,14 +2109,14 @@ async function init() {
   }
   try {
     const key = await idbGetKey();
-    if (key) { CK = key; await openData(); }
+    if (key) { CK = key; await openData(); await afterUnlock(); }
     else gate = 'unlock';
   } catch (ex) {
     gate = 'error';
     gateError = `Nie udało się odczytać danych: ${ex.message}`;
   }
   render();
-  if (ready && sync.cfg) syncNow();
+  if (ready && sync.cfg && gate !== 'upgrade') syncNow();
 }
 
 /* ===== Zdjęcia zakupów: szyfrowane, w IndexedDB, do chmury wysyłane raz ===== */
@@ -2031,22 +2256,34 @@ async function addPhotos(input) {
 }
 
 // Synchronizacja zdjęć: nowe wysyłamy raz, brakujące pobieramy z chmury, osierocone usuwamy lokalnie
+// Zdjęcia w chmurze szyfruje klucz ich zakresu: wspólne – klucz wspólny, osobiste – hasło tej osoby.
+// Partner nie ma klucza do Twoich zdjęć osobistych, więc nie da się ich odczytać.
+const sealBytes = async (key, bytes) => {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  return { iv: b64(iv), ct: b64(new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, bytes))) };
+};
+const openBytes = async (key, box) => new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(box.iv) }, key, unb64(box.ct)));
+
 async function syncPhotos() {
   const cfg = sync.cfg;
-  const refs = () => new Set(state.photos.map((p) => p.id));
-  for (const pid of refs()) {
+  const keyOf = (scope) => (scope === SHARED ? SK : CK);
+  const refs = () => new Map(state.photos.map((p) => [p.id, p.scope || SHARED]));
+  for (const [pid, scope] of refs()) {
     const rec = await photoGet(pid);
     if (rec && !rec.up) {
-      await rpc(cfg, 'budget_put_photo', { hid: cfg.hid, pid, data: JSON.stringify({ iv: rec.iv, ct: rec.ct }) });
+      const sealed = await sealBytes(keyOf(scope), await openBytes(CK, rec));
+      await rpc(cfg, 'budget_put_photo', { hid: cfg.hid, pid, data: JSON.stringify(sealed) });
       await photoPut(pid, { ...rec, up: true });
     }
   }
-  for (const pid of refs()) {
+  for (const [pid, scope] of refs()) {
     if (await photoGet(pid)) continue;
     const data = await rpc(cfg, 'budget_get_photo', { hid: cfg.hid, pid });
-    if (data) await photoPut(pid, { ...JSON.parse(data), up: true });
+    if (!data) continue;
+    await storePhoto(pid, await openBytes(keyOf(scope), JSON.parse(data)));
+    await photoPut(pid, { ...(await photoGet(pid)), up: true });
   }
-  const live = refs();
+  const live = new Set(refs().keys());
   for (const key of await photoKeys()) if (!live.has(key) && !pendingPhotoIds.has(key)) await photoDel(key);
 }
 
