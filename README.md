@@ -90,7 +90,7 @@ Przechowuj kopie w bezpiecznym miejscu. Nawet zaszyfrowana kopia jest bezwartoś
 - **Budżet**: dochody, kategorie z ikonami, kolorami i limitami oraz lista wydatków. Przy każdym wydatku możesz od razu zmienić kategorię. Filtr pokazuje np. tylko „Bez kategorii”.
 - **Cykliczne z kalendarza** (w Budżecie): każdy wydatek cykliczny (co miesiąc albo co rok) przypisujesz do kategorii. Kategoria pokazuje, ile wynosi co miesiąc (roczne dzielone przez 12).
 - **Wykresy**: wykres kołowy (na co poszły pieniądze), wydane kwoty w porównaniu z limitami i trend z ostatnich 6 miesięcy.
-- **Kalendarz**: wydarzenia (urodziny, prezenty, wyjazdy). Przycisk **Opłać** dodaje wydatek do budżetu. Wydarzenia cykliczne przesuwają się same na kolejny rok.
+- **Kalendarz**: wydarzenia (urodziny, prezenty, wyjazdy). Kliknij dzień, żeby zobaczyć wszystkie jego wydarzenia. Przy wybranym wydarzeniu kliknij **Opłać**, a wydatek trafi do budżetu. Jednego dnia możesz mieć kilka wydarzeń. Wydarzenia cykliczne przesuwają się same na kolejny termin.
 - **Ustawienia**: imiona, synchronizacja, kopia zapasowa, blokada i dane przykładowe. Jeśli zostały zobowiązania z poprzedniej wersji, pojawi się przycisk, który zamienia je na cykliczne wydarzenia w kalendarzu.
 
 ## Kategorie
