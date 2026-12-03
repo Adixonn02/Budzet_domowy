@@ -446,8 +446,11 @@ const endDate = (l) => dueIn(addYM(ymOf(nextDue(l)), installmentsLeft(l) - 1), l
 const byNextDue = (a, b) => nextDue(a).localeCompare(nextDue(b));
 
 const openEvents = () => state.events.filter((e) => !e.paid).sort((a, b) => a.date.localeCompare(b.date));
+// Kategoria z limitem już obejmuje swoje koszty, więc wydarzenie w niej nie dolicza rezerwy (bez podwójnego liczenia)
+const inLimit = (e) => (Number(catInfo(e.categoryId).limit) || 0) > 0;
 // Miesięczna płatność liczy się w rezerwie tylko w miesiącu, w którym ma termin (po opłaceniu termin przechodzi dalej)
 const reserveFor = (e) => {
+  if (inLimit(e)) return 0;
   if (e.repeat === 'monthly') return ymOf(e.date) === ymOf(today()) ? Number(e.amount) : 0;
   return Number(e.amount) / Math.max(1, monthDiff(today(), e.date));
 };
@@ -856,7 +859,7 @@ function viewCalendar() {
   const openRow = (e) => `<div class="row">
     <div class="grow"><b>${esc(e.title)}</b>
       <small class="muted">${fmtDate(e.date)} · ${inDays(e.date)} · ${esc(catInfo(e.categoryId).name)}${e.repeat === 'yearly' ? ' · co roku' : e.repeat === 'monthly' ? ' · co miesiąc' : ''}</small>
-      ${e.repeat === 'monthly' ? '<small class="muted">płatność w każdym miesiącu</small>' : e.date >= t ? `<small class="muted">odkładaj ${money(reserveFor(e))}/mies. do terminu</small>` : '<small class="ok">termin minął – oznacz jako opłacone</small>'}
+      ${inLimit(e) ? '<small class="muted">w limicie kategorii – bez dodatkowej rezerwy</small>' : e.repeat === 'monthly' ? '<small class="muted">płatność w każdym miesiącu</small>' : e.date >= t ? `<small class="muted">odkładaj ${money(reserveFor(e))}/mies. do terminu</small>` : '<small class="ok">termin minął – oznacz jako opłacone</small>'}
       ${e.note ? `<small class="muted">${esc(e.note)}</small>` : ''}
     </div>
     <div class="right"><b>${money(e.amount)}</b>
