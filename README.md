@@ -33,7 +33,20 @@ Jednorazowa konfiguracja, ok. 5 minut:
 2. W projekcie otwórz **SQL Editor → New query**, wklej zawartość `supabase/schema.sql` i kliknij **Run**.
 3. Przejdź do **Project Settings → API** i skopiuj **Project URL** oraz klucz **anon public**. Nigdy nie używaj klucza `service_role`.
 4. **Pierwszy telefon:** Ustawienia → Synchronizacja → **Utwórz wspólny budżet**, wpisz adres i klucz. Skopiuj kod połączenia przyciskiem „Kopiuj kod”.
-5. **Drugi telefon:** otwórz aplikację, wybierz **Dołączam do budżetu partnera**, wklej kod i wpisz **to samo hasło**. Jeśli hasło się nie zgadza, aplikacja tego nie zapisze.
+5. **Drugi telefon:** otwórz aplikację, wybierz **Dołączam do budżetu partnera**, wklej kod, wybierz, kim jesteś (Osoba 1 lub Osoba 2), i ustaw **swoje hasło osobiste**. Musi być inne niż hasło partnera.
+
+## Wspólny budżet i dane osobiste
+
+Każda osoba ma na swoim telefonie:
+
+- **Wspólną kasę**: wspólne wydatki (wybierz „Wspólny – z wspólnej kasy”) i wpłaty na kasę. Obie osoby widzą je tak samo.
+- **Osobisty budżet**: swoje dochody, wydatki („Mój”), raty i wydarzenia. Partner ich nie widzi.
+
+Dane osobiste szyfruje **Twoje hasło osobiste**, a wspólne klucz z kodu połączenia. Partner ma kod, więc widzi wspólną kasę, ale do Twoich danych osobistych nie ma klucza. To działa tylko wtedy, gdy hasła są różne. Aplikacja nie może tego sprawdzić, więc dbaj o to sam.
+
+Wpłata na kasę (**Wpłać na wspólną kasę**) zmniejsza Twoje „Do dyspozycji” i zwiększa saldo kasy.
+
+**Aktualizacja z poprzedniej wersji:** telefon, który założył budżet, wybiera „Przenieś budżet” i ustawia nowe hasło osobiste. Partner otwiera aplikację, wybiera „Dołącz ponownie” i wkleja nowy kod. Jego dane osobiste są na jego telefonie, więc dołączając ponownie, zapisze je w chmurze.
 
 Jak to działa:
 
@@ -44,8 +57,8 @@ Jak to działa:
 
 Ważne:
 
-- **Kod połączenia to nie wszystko.** Sam kod nie pozwala odczytać danych, bo potrzebne jest jeszcze hasło. Mimo to nie wysyłaj kodu w publicznym miejscu.
-- W Supabase widać tylko zaszyfrowany zapis (`enc`), nie kwoty ani opisy.
+- **Kod połączenia daje dostęp do wspólnej kasy** (zawiera klucz wspólny). Nie wysyłaj go w publicznym miejscu.
+- W Supabase widać tylko zaszyfrowane bloki, bez kwot i opisów.
 
 ## Kopia zapasowa
 
@@ -87,8 +100,8 @@ Przechowuj kopie w bezpiecznym miejscu. Nawet zaszyfrowana kopia jest bezwartoś
 
 ## Jak liczone są wartości
 
-- **Do dyspozycji** = dochody − raty − limity kategorii − rezerwa na wydarzenia.
-- **Rezerwa na wydarzenie** = kwota ÷ liczba miesięcy do terminu (minimum 1).
-- **Rozliczenie**: wydatki „Wspólny 50/50” dzielicie po połowie. Saldo pokazuje, kto komu oddaje różnicę. Wydatki „Osobiste” się nie rozliczają.
+- **Do dyspozycji** (tylko Twoje pieniądze) = Twoje dochody − wpłaty do kasy − Twoje wydatki w miesiącu − Twoje raty − rezerwa na Twoje wydarzenia. Limity kategorii nie wchodzą w to wyliczenie.
+- **Rezerwa na wydarzenie** = kwota ÷ liczba miesięcy do terminu (minimum 1). Wydarzenie wspólne rezerwuje z kasy, nie z Twojego budżetu.
+- **Wspólna kasa**: saldo = wszystkie wpłaty − wspólne wydatki. Wspólne raty nie są jeszcze liczone w saldzie kasy.
 - **Raty**: następna płatność to najbliższy wybrany dzień miesiąca. Opłacenie raty przed terminem przesuwa termin na kolejny miesiąc.
 - **Limit 0** oznacza brak limitu.
