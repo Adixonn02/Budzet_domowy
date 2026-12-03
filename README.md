@@ -86,12 +86,12 @@ Przechowuj kopie w bezpiecznym miejscu. Nawet zaszyfrowana kopia jest bezwartoś
 
 ## Zakładki
 
-- **Przegląd** (ekran startowy): karta „Najbliższe 14 dni” z wydarzeniami i ratami z sumą, kwota „Do dyspozycji”, dochody, raty, limity, rezerwa na wydarzenia, budżet w miesiącu i rozliczenie wspólnych wydatków.
-- **Budżet**: dochody obojga, kategorie z ikonami, kolorami i limitami oraz lista wydatków. Przy każdym wydatku możesz od razu zmienić kategorię. Filtr pokazuje np. tylko „Bez kategorii”.
+- **Przegląd** (ekran startowy): karta „Najbliższe 14 dni” z wydarzeniami i sumą, kwota „Do dyspozycji”, dochody, wydatki, rezerwa na wydarzenia, wspólna kasa z wpłatami i budżet w miesiącu.
+- **Budżet**: dochody, kategorie z ikonami, kolorami i limitami oraz lista wydatków. Przy każdym wydatku możesz od razu zmienić kategorię. Filtr pokazuje np. tylko „Bez kategorii”.
+- **Cykliczne z kalendarza** (w Budżecie): każdy wydatek cykliczny (co miesiąc albo co rok) przypisujesz do kategorii. Kategoria pokazuje, ile wynosi co miesiąc (roczne dzielone przez 12).
 - **Wykresy**: wykres kołowy (na co poszły pieniądze), wydane kwoty w porównaniu z limitami i trend z ostatnich 6 miesięcy.
 - **Kalendarz**: wydarzenia (urodziny, prezenty, wyjazdy). Przycisk **Opłać** dodaje wydatek do budżetu. Wydarzenia cykliczne przesuwają się same na kolejny rok.
-- **Zobowiązania**: raty, pożyczki i kredyty z postępem spłaty.
-- **Ustawienia**: imiona, synchronizacja, kopia zapasowa, blokada i dane przykładowe.
+- **Ustawienia**: imiona, synchronizacja, kopia zapasowa, blokada i dane przykładowe. Jeśli zostały zobowiązania z poprzedniej wersji, pojawi się przycisk, który zamienia je na cykliczne wydarzenia w kalendarzu.
 
 ## Kategorie
 
@@ -100,8 +100,8 @@ Przechowuj kopie w bezpiecznym miejscu. Nawet zaszyfrowana kopia jest bezwartoś
 
 ## Jak liczone są wartości
 
-- **Do dyspozycji** (tylko Twoje pieniądze) = Twoje dochody − wpłaty do kasy − Twoje wydatki w miesiącu − Twoje raty − rezerwa na Twoje wydarzenia. Limity kategorii nie wchodzą w to wyliczenie.
+- **Do dyspozycji** (tylko Twoje pieniądze) = Twoje dochody − wpłaty do kasy − Twoje wydatki w miesiącu − rezerwa na Twoje wydarzenia. Limity kategorii nie wchodzą w to wyliczenie.
 - **Rezerwa na wydarzenie** = kwota ÷ liczba miesięcy do terminu (minimum 1). Wydarzenie wspólne rezerwuje z kasy, nie z Twojego budżetu.
 - **Wspólna kasa**: saldo = wszystkie wpłaty − wspólne wydatki. Wspólne raty nie są jeszcze liczone w saldzie kasy.
-- **Raty**: następna płatność to najbliższy wybrany dzień miesiąca. Opłacenie raty przed terminem przesuwa termin na kolejny miesiąc.
+- **Raty**: rata to cykliczne wydarzenie miesięczne. Po opłaceniu termin przesuwa się na kolejny miesiąc. Gdy rat ma już nie być, usuń wydarzenie w kalendarzu.
 - **Limit 0** oznacza brak limitu.
