@@ -139,6 +139,8 @@ h3{margin:14px 0 4px}
 .gallery img,.gallery .ph{width:100%;aspect-ratio:3/4;object-fit:cover;border-radius:10px;border:1px solid var(--line)}
 .gallery .ph{display:flex;align-items:center;justify-content:center;text-align:center;font-size:13px;padding:6px;color:var(--muted)}
 .uplabel{display:inline-flex;align-items:center;cursor:pointer;line-height:1.2}
+.scan{border:1px dashed var(--line);border-radius:12px;padding:10px;margin:8px 0}
+.scan p{margin:6px 0 0}
 .ocr{border:1px solid var(--line);border-radius:12px;padding:12px;margin:10px 0;background:var(--bg)}
 .ocr h3{margin:0 0 6px}
 .ocr-row{display:grid;grid-template-columns:minmax(0,1fr) 92px auto;gap:6px;align-items:center;margin:6px 0}
@@ -1024,6 +1026,9 @@ function catForm(item) {
 function expenseForm(item) {
   const t = today();
   const dflt = ui.month === ymOf(t) ? t : `${ui.month}-01`;
+  // Zdjęcia i produkty z paragonu przy nowym wydatku zapisują się dopiero razem z wydatkiem
+  const pend = { id: item?.id || uid(), photos: [], items: [], scanTotals: [], saved: false };
+  if (!item) $('#dlg').addEventListener('close', () => { if (!pend.saved) discardPending(pend); }, { once: true });
   openForm({
     title: item ? 'Edytuj wydatek' : 'Nowy wydatek',
     values: item ?? { date: dflt, paidBy: 'A', split: 'half', categoryId: state.categories[0]?.id ?? '' },
@@ -1063,6 +1068,7 @@ function expenseForm(item) {
           else evHint.textContent = '';
         }
       });
+      if (!item) setupReceiptScan(form, pend);
     },
     onSave: (v) => {
       const newId = v.eventId || undefined;
@@ -1071,7 +1077,16 @@ function expenseForm(item) {
       // Zmiana powiązania: stare wydarzenie wraca do planu, nowe zostaje opłacone
       if (oldId && oldId !== newId) { const old = byId(state.events, oldId); if (old) reopenEvent(old); }
       if (newId && newId !== oldId) { const ne = byId(state.events, newId); if (ne) settleEvent(ne); }
-      saveItem('expenses', item, v);
+      if (item) { saveItem('expenses', item, v); return; }
+      pend.saved = true;
+      state.expenses.push({ id: pend.id, ...v, updatedAt: now() });
+      for (const pid of pend.photos) {
+        pendingPhotoIds.delete(pid);
+        state.photos.push({ id: pid, expenseId: pend.id, updatedAt: now() });
+      }
+      for (const it of pend.items) {
+        state.items.push({ id: uid(), expenseId: pend.id, photoId: it.photoId, name: it.name, amount: it.amount, updatedAt: now() });
+      }
     },
   });
 }
@@ -2032,7 +2047,7 @@ async function syncPhotos() {
     if (data) await photoPut(pid, { ...JSON.parse(data), up: true });
   }
   const live = refs();
-  for (const key of await photoKeys()) if (!live.has(key)) await photoDel(key);
+  for (const key of await photoKeys()) if (!live.has(key) && !pendingPhotoIds.has(key)) await photoDel(key);
 }
 
 /* ===== Produkty z paragonu: odczyt tekstu ze zdjęcia (OCR w przeglądarce, bez wysyłania zdjęć) ===== */
@@ -2180,6 +2195,58 @@ const itemsSection = (e) => {
     <p class="muted">Suma produktów: <b>${money(total)}</b> · kwota wydatku: <b>${money(e.amount)}</b>
       ${Math.abs(diff) > 0.009 ? ` <span class="tag warn">różnica ${money(diff)}</span>` : ' <span class="ok">✓ zgadza się</span>'}</p>`;
 };
+
+/* ===== Zdjęcie paragonu przy tworzeniu wydatku: kwota i produkty wczytują się od razu ===== */
+const pendingPhotoIds = new Set(); // zdjęcia z niezapisanego formularza – synchronizacja ich nie usuwa
+
+function setupReceiptScan(form, pend) {
+  const box = document.createElement('div');
+  box.className = 'scan';
+  box.innerHTML = `<label class="primary small uplabel">📷 Zdjęcie paragonu<input type="file" accept="image/*" hidden></label>
+    <p class="muted" id="scanMsg">Zrób zdjęcie paragonu, a kwota i produkty wczytają się automatycznie.</p>`;
+  form.querySelector('h2').after(box);
+  form.elements.categoryId.addEventListener('change', () => { pend.catChosen = true; });
+  box.querySelector('input').addEventListener('change', (ev) => scanReceiptInto(form, pend, ev.target));
+}
+
+async function scanReceiptInto(form, pend, input) {
+  const file = input.files[0];
+  input.value = '';
+  if (!file) return;
+  const msg = form.querySelector('#scanMsg');
+  msg.textContent = 'Odczytuję paragon… (kilka sekund)';
+  try {
+    const bytes = await compressPhoto(file);
+    const pid = randomHex(12);
+    await storePhoto(pid, bytes);
+    pendingPhotoIds.add(pid);
+    pend.photos.push(pid);
+    const { data } = await (await getOcrWorker()).recognize(await prepareForOcr(bytes));
+    const parsed = parseReceipt(data.text);
+    const total = parsed.total ?? sum(parsed.items, (i) => i.amount);
+    pend.items.push(...parsed.items.map((i) => ({ name: i.name, amount: i.amount, photoId: pid })));
+    if (total > 0) {
+      pend.scanTotals.push(total);
+      form.elements.amount.value = sum(pend.scanTotals, (x) => x).toFixed(2);
+    }
+    if (!form.elements.description.value.trim()) form.elements.description.value = 'Zakupy';
+    if (!pend.catChosen && catExists('c-jedzenie')) form.elements.categoryId.value = 'c-jedzenie';
+    const warn = Math.round(data.confidence) < 70 ? ' Odczyt może być niedokładny.' : '';
+    msg.textContent = total > 0
+      ? `Rozpoznano ${parsed.items.length} produktów, suma ${money(total)}.${warn} Kwotę możesz poprawić przed zapisem.`
+      : `Nie rozpoznano kwoty.${warn} Wpisz ją ręcznie.`;
+  } catch (ex) {
+    msg.textContent = ex.message || 'Nie udało się odczytać paragonu.';
+  }
+}
+
+// Anulowanie formularza: zdjęcia z niezapisanego wydatku są usuwane
+function discardPending(pend) {
+  for (const pid of pend.photos) {
+    pendingPhotoIds.delete(pid);
+    photoDel(pid).catch(() => {});
+  }
+}
 
 let toastTimer;
 function toast(msg) {
