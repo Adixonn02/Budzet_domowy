@@ -97,11 +97,8 @@ input[type=color]{height:44px;padding:4px}
 .dnum{font-size:13px;font-weight:600}
 .chip{font-size:11px;line-height:1.3;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;background:var(--primary);color:var(--primary-ink);border:0;border-radius:6px;padding:2px 5px;width:100%}
 .chip.paid{opacity:.4}
-.liab .amt{font-size:18px;white-space:nowrap}
-.liab.done{opacity:.75}
 .kvs{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:14px;color:var(--muted);margin-top:4px}
 .kvs b{color:var(--text)}
-.liab .actions{margin-top:10px}
 details.card summary{cursor:pointer;font-weight:600}
 details.card .card{margin-top:10px}
 .empty{color:var(--muted);text-align:center;padding:14px 0;margin:0}
@@ -194,7 +191,7 @@ pre.sql{white-space:pre;overflow:auto;max-width:100%;background:var(--bg);border
 
 /* ===== Stałe ===== */
 const KEY = 'budzet-domowy-v1';
-const TABS = [['przeglad','Przegląd'],['budzet','Budżet'],['wykresy','Wykresy'],['raport','Raport'],['kalendarz','Kalendarz'],['zobowiazania','Zobowiązania'],['ustawienia','Ustawienia']];
+const TABS = [['przeglad','Przegląd'],['budzet','Budżet'],['wykresy','Wykresy'],['raport','Raport'],['kalendarz','Kalendarz'],['ustawienia','Ustawienia']];
 const WEEKDAYS = ['Pn','Wt','Śr','Cz','Pt','So','Nd'];
 const COLLS = ['incomes','categories','expenses','events','liabilities','photos','items','transfers'];
 const PALETTE = ['#4e79a7','#f28e2b','#e15759','#76b7b2','#59a14f','#edc948','#b07aa1','#ff9da7','#9c755f','#7f7f7f'];
@@ -522,19 +519,12 @@ const groupByCat = (list) => {
 };
 
 const installmentsLeft = (l) => Math.max(0, l.installmentsTotal - l.installmentsPaid);
-const activeLiabs = () => state.liabilities.filter((l) => installmentsLeft(l) > 0);
-const monthlyInstallments = () => sum(activeLiabs(), (l) => l.installmentAmount);
-const remainingDebt = () => sum(activeLiabs(), (l) => installmentsLeft(l) * l.installmentAmount);
-// Wspólne raty płaci się z kasy, więc obciążają one tylko kasę, a nie osobisty budżet
-const obligationOf = (k) => sum(activeLiabs(), (l) => l.owner === k ? l.installmentAmount : 0);
-const sharedInstallments = () => sum(activeLiabs(), (l) => l.owner === 'half' ? l.installmentAmount : 0);
 // paidThrough = miesiąc terminu ostatnio opłaconej raty. Gdy go brak (dane sprzed poprawki), termin liczymy z dzisiejszej daty.
 const nextDue = (l) => {
   if (l.paidThrough) return dueIn(addYM(l.paidThrough, 1), l.dueDay);
   const t = today(); let d = dueIn(ymOf(t), l.dueDay); if (d < t) d = dueIn(addYM(ymOf(t), 1), l.dueDay); return d;
 };
 const endDate = (l) => dueIn(addYM(ymOf(nextDue(l)), installmentsLeft(l) - 1), l.dueDay);
-const byNextDue = (a, b) => nextDue(a).localeCompare(nextDue(b));
 
 const openEvents = () => state.events.filter((e) => !e.paid).sort((a, b) => a.date.localeCompare(b.date));
 // Kategoria z limitem już obejmuje swoje koszty, więc wydarzenie w niej nie dolicza rezerwy (bez podwójnego liczenia)
@@ -589,13 +579,19 @@ const monthNav = (ym, p) => `
     <button class="ghost" data-action="${p}Next" aria-label="Następny miesiąc">›</button>
     ${ym !== ymOf(today()) ? `<button class="ghost small" data-action="${p}Now">Dziś</button>` : ''}
   </div>`;
+// Cykliczne wydarzenia z kalendarza (co miesiąc, co rok) i ich wartość miesięczna
+const recurringEvents = () => state.events.filter((e) => e.repeat === 'monthly' || e.repeat === 'yearly').sort((a, b) => a.title.localeCompare(b.title, 'pl'));
+const monthlyOf = (e) => (e.repeat === 'monthly' ? Number(e.amount) : Number(e.amount) / 12);
+const plannedMonthly = (catId) => sum(recurringEvents().filter((e) => (catExists(e.categoryId) ? e.categoryId : NONE.id) === catId), monthlyOf);
 const catRow = (c, spent) => {
   const limit = c.limit || 0;
+  const planned = plannedMonthly(c.id);
   return `<div class="cat">
     <div class="rowline">
       <span><i class="dot" style="background:${c.color}"></i>${esc(c.icon)} ${esc(c.name)}</span>
       <span>${money(spent)} ${limit ? `<span class="muted">/ ${money(limit)}</span>` : '<span class="muted">bez limitu</span>'}</span>
     </div>
+    ${planned ? `<small class="muted">co miesiąc z kalendarza: ${money(planned)}</small>` : ''}
     ${limit ? bar(spent, limit) : ''}
   </div>`;
 };
@@ -610,29 +606,6 @@ const transfersHTML = (ym) => {
       <div class="grow"><b>${esc(nameOf(t.from))} → wspólna kasa</b><small class="muted">${fmtDate(t.date)}${t.note ? ` · ${esc(t.note)}` : ''}</small></div>
       <div class="right"><b>${money(t.amount)}</b><div class="icons"><button class="ghost small danger" data-action="delTransfer" data-id="${t.id}">Usuń</button></div></div>
     </div>`).join('');
-};
-const liabCard = (l) => {
-  const active = installmentsLeft(l) > 0;
-  return `<article class="card liab ${active ? '' : 'done'}">
-    <div class="head">
-      <div><h3>${esc(l.name)}</h3><small class="muted">${esc(l.creditor || '—')} · ${esc(nameOf(l.owner))}</small></div>
-      <b class="amt">${money(l.installmentAmount)} <small class="muted">/ mies.</small></b>
-    </div>
-    ${bar(l.installmentsPaid, l.installmentsTotal)}
-    <div class="kvs">
-      <span>Rata ${l.installmentsPaid} z ${l.installmentsTotal}</span>
-      ${active ? `<span>Pozostało: <b>${money(installmentsLeft(l) * l.installmentAmount)}</b></span>
-        <span>Następna: <b>${fmtDate(nextDue(l))}</b></span>
-        <span>Ostatnia: <b>${fmtDate(endDate(l))}</b></span>` : '<span class="ok">✅ spłacone w całości</span>'}
-    </div>
-    ${l.note ? `<p class="muted">${esc(l.note)}</p>` : ''}
-    <div class="actions">
-      ${active ? `<button class="primary small" data-action="payInst" data-id="${l.id}">+1 opłacona rata</button>` : ''}
-      ${l.installmentsPaid > 0 ? `<button class="ghost small" data-action="undoInst" data-id="${l.id}">Cofnij ratę</button>` : ''}
-      <button class="ghost small" data-action="editLiab" data-id="${l.id}">Edytuj</button>
-      <button class="ghost small danger" data-action="delLiab" data-id="${l.id}">Usuń</button>
-    </div>
-  </article>`;
 };
 
 // Wykresy SVG (bez zewnętrznych bibliotek, działają offline)
@@ -683,11 +656,6 @@ function upcomingItems(days = HORIZON_DAYS) {
   for (const e of openEvents()) {
     const n = daysBetween(t, e.date);
     if (n >= 0 && n <= days) items.push({ icon: '🎉', title: e.title, date: e.date, amount: Number(e.amount), sub: catInfo(e.categoryId).name });
-  }
-  for (const l of activeLiabs()) {
-    const d = nextDue(l);
-    const n = daysBetween(t, d);
-    if (n >= 0 && n <= days) items.push({ icon: '💳', title: l.name, date: d, amount: Number(l.installmentAmount), sub: `rata ${l.installmentsPaid + 1} z ${l.installmentsTotal} · ${nameOf(l.owner)}` });
   }
   return items.sort((a, b) => a.date.localeCompare(b.date));
 }
@@ -814,11 +782,11 @@ function viewReport() {
 /* ===== Widoki ===== */
 function viewDashboard() {
   const ym = ui.month, me = role();
-  const income = incomeOf(), debts = obligationOf(me), paidToKasa = kasaInFrom(me, ym);
+  const income = incomeOf(), paidToKasa = kasaInFrom(me, ym);
   const mine = monthExpenses(ym).filter((e) => scopeOfRec('expenses', e) === me);
   const personal = sum(mine, (e) => e.amount);
   const reserve = monthlyReserve(me), sharedReserve = monthlyReserve(SHARED);
-  const free = income - paidToKasa - personal - debts - reserve;
+  const free = income - paidToKasa - personal - reserve;
   const list = monthExpenses(ym), map = groupTotals(list);
   const spent = sum(list, (e) => e.amount);
   const rows = [...state.categories, ...(map[NONE.id] ? [NONE] : [])];
@@ -827,10 +795,9 @@ function viewDashboard() {
     ${reportCard()}
     ${monthNav(ym, 'month')}
     <section class="stats">
-      <div class="stat hero ${free < 0 ? 'neg' : ''}"><span>Do dyspozycji – tylko Twoje pieniądze</span><b>${money(free)}</b><small>twoje dochody − wpłaty do kasy − twoje wydatki − twoje raty − rezerwa na twoje wydarzenia</small></div>
+      <div class="stat hero ${free < 0 ? 'neg' : ''}"><span>Do dyspozycji – tylko Twoje pieniądze</span><b>${money(free)}</b><small>twoje dochody − wpłaty do kasy − twoje wydatki − rezerwa na twoje wydarzenia</small></div>
       ${stat('Twoje dochody', money(income), 'prywatne – partner ich nie widzi')}
       ${stat('Twoje wydatki', money(personal), `w tym miesiącu · wpłaty do kasy: ${money(paidToKasa)}`)}
-      ${stat('Twoje raty', money(debts), 'miesięcznie')}
       ${stat('Rezerwa na wydarzenia', money(reserve), 'twoje wydarzenia · miesięcznie')}
       ${stat('Wspólna kasa', money(kasaBalance()), `rezerwa wspólna: ${money(sharedReserve)}`)}
     </section>
@@ -878,6 +845,14 @@ function viewBudget() {
       <div class="head"><h2>Kategorie i limity</h2><button class="primary small" data-action="addCat">+ Kategoria</button></div>
       ${state.categories.map((c) => `<div class="row">${catRow(c, map[c.id] || 0)}<div class="icons">${edit('editCat', c.id)}${del('delCat', c.id)}</div></div>`).join('')}
       <p class="muted">Limit 0 = brak limitu. Usunięcie kategorii nie kasuje wydatków – trafiają do „Bez kategorii”.</p>
+    </section>
+    <section class="card">
+      <div class="head"><h2>Cykliczne z kalendarza</h2></div>
+      <p class="muted">Przypisz każdy cykliczny wydatek do kategorii. Kategoria pokaże, ile wynosi co miesiąc.</p>
+      ${recurringEvents().length ? recurringEvents().map((e) => `<div class="row">
+          <div class="grow"><b>${esc(e.title)}</b><small class="muted">${money(e.amount)} · ${e.repeat === 'monthly' ? 'co miesiąc' : 'co rok'}${e.repeat === 'yearly' ? ` · ${money(monthlyOf(e))} miesięcznie` : ''}</small></div>
+          <select class="catpick" data-change="setEventCat" data-id="${e.id}" aria-label="Kategoria cyklicznego wydatku">${catOptions(e.categoryId)}</select>
+        </div>`).join('') : empty('Brak cyklicznych wydarzeń. Dodaj w kalendarzu czynsz, ratę albo abonament.')}
     </section>
     <section class="card">
       <div class="head"><h2>Wydatki – ${esc(ymLabel(ym))}</h2><button class="primary small" data-action="addExp">+ Wydatek</button></div>
@@ -984,20 +959,6 @@ function viewCalendar() {
     ${paid.length ? `<details class="card"><summary>Opłacone (${paid.length})</summary>${paid.map(paidRow).join('')}</details>` : ''}`;
 }
 
-function viewLiabilities() {
-  const act = activeLiabs().sort(byNextDue);
-  const done = state.liabilities.filter((l) => installmentsLeft(l) === 0);
-  const nxt = act[0];
-  return `
-    <section class="stats">
-      ${stat('Raty miesięcznie', money(monthlyInstallments()), `twoje: ${money(obligationOf(role()))} · wspólne (z kasy): ${money(sharedInstallments())}`)}
-      ${stat('Pozostało do spłaty', money(remainingDebt()), `${act.length} aktywnych zobowiązań`)}
-      ${stat('Najbliższa rata', nxt ? money(nxt.installmentAmount) : '—', nxt ? `${nxt.name} · ${fmtDate(nextDue(nxt))}` : 'Brak aktywnych rat 🎉')}
-    </section>
-    <div class="head"><h2>Aktywne zobowiązania</h2><button class="primary small" data-action="addLiab">+ Zobowiązanie</button></div>
-    ${act.length ? act.map(liabCard).join('') : empty('Brak aktywnych zobowiązań. Dodaj raty, pożyczki i kredyty, żeby mieć je w jednym miejscu.')}
-    ${done.length ? `<details class="card"><summary>Spłacone (${done.length})</summary>${done.map(liabCard).join('')}</details>` : ''}`;
-}
 
 function viewSettings() {
   return `
@@ -1016,6 +977,11 @@ function viewSettings() {
         <button class="ghost" data-action="importPick">Importuj z pliku</button>
       </div>
     </section>
+    ${state.liabilities.length ? `<section class="card">
+      <h2>Zobowiązania z poprzedniej wersji</h2>
+      <p class="muted">Raty i pożyczki zostały z poprzedniej wersji (${state.liabilities.length}). Zamień je na cykliczne wydarzenia w kalendarzu, żeby trafiły do Budżetu.</p>
+      <div class="actions"><button class="primary" data-action="convertLiab">Zamień na cykliczne wydarzenia</button></div>
+    </section>` : ''}
     <section class="card">
       <h2>Inne</h2>
       <div class="actions">
@@ -1026,7 +992,7 @@ function viewSettings() {
     </section>`;
 }
 
-const VIEWS = { przeglad: viewDashboard, budzet: viewBudget, wykresy: viewCharts, raport: viewReport, kalendarz: viewCalendar, zobowiazania: viewLiabilities, ustawienia: viewSettings };
+const VIEWS = { przeglad: viewDashboard, budzet: viewBudget, wykresy: viewCharts, raport: viewReport, kalendarz: viewCalendar, ustawienia: viewSettings };
 
 function render() {
   if (!ready || gate === 'upgrade') { renderGate(); return; }
@@ -1085,7 +1051,6 @@ $('#dlgForm').addEventListener('submit', (e) => {
 
 const catOpts = () => state.categories.map((c) => [c.id, `${c.icon} ${c.name}`]);
 // Na tym telefonie można dodać tylko własne pieniądze albo wspólną kasę (partner ma swoje na swoim telefonie)
-const ownerOptsMine = () => [[role(), `${nameOf(role())} – mój osobisty`], ['half', 'Wspólny – z kasy']];
 const splitOpts = [['self', 'Mój – z mojego budżetu'], ['half', 'Wspólny – z wspólnej kasy']];
 const repeatOpts = [['none', 'Jednorazowe'], ['monthly', 'Co miesiąc (np. abonament, czynsz)'], ['yearly', 'Co roku (np. urodziny)']];
 
@@ -1225,30 +1190,26 @@ function eventForm(item, date) {
   });
 }
 
-function liabForm(item) {
-  openForm({
-    title: item ? 'Edytuj zobowiązanie' : 'Nowe zobowiązanie',
-    values: item ?? { owner: role(), installmentsPaid: 0, dueDay: 10 },
-    fields: [
-      { name: 'name', label: 'Nazwa', type: 'text', placeholder: 'np. Rata za telefon', required: true },
-      { name: 'creditor', label: 'Wierzyciel (opcjonalnie)', type: 'text', placeholder: 'np. bank, operator, sklep' },
-      { name: 'owner', label: 'Kto spłaca', type: 'select', options: ownerOptsMine(), required: true },
-      { name: 'installmentAmount', label: 'Kwota raty (zł)', type: 'number', min: 0.01, step: '0.01', required: true },
-      { name: 'installmentsTotal', label: 'Liczba rat łącznie', type: 'number', min: 1, step: '1', required: true },
-      { name: 'installmentsPaid', label: 'Ile rat już opłacono', type: 'number', min: 0, step: '1', required: true },
-      { name: 'dueDay', label: 'Dzień miesiąca, w którym płacicie', type: 'number', min: 1, max: 31, step: '1', required: true },
-      { name: 'note', label: 'Notatka (opcjonalnie)', type: 'textarea' },
-    ],
-    onSave: (v) => {
-      if (v.installmentsPaid > v.installmentsTotal) return 'Opłaconych rat nie może być więcej niż wszystkich.';
-      // Ręczna zmiana liczby rat unieważnia zapamiętany miesiąc – termin wyliczy się od nowa
-      if (item && v.installmentsPaid !== item.installmentsPaid) v.paidThrough = undefined;
-      saveItem('liabilities', item, v);
-    },
-  });
-}
 
 /* ===== Akcje ===== */
+// Zobowiązania (raty, pożyczki) zamieniamy na miesięczne wydarzenia w kalendarzu. Kalendarz nie zna końca spłaty,
+// więc w notatce zostaje liczba pozostałych rat i data ostatniej. Wydarzenia bez kategorii przypiszesz w Budżecie.
+function convertLiabilities() {
+  const n = state.liabilities.length;
+  if (!n || !confirm(`Zamienić ${n} zobowiązań na cykliczne wydarzenia w kalendarzu? Zobowiązania znikną z aplikacji, a wydarzenia przejmą ich kwoty i terminy.`)) return;
+  for (const l of [...state.liabilities]) {
+    const left = installmentsLeft(l);
+    if (left > 0) {
+      const shared = l.owner === 'half';
+      const note = `Zamieniona rata: pozostało ${left} z ${l.installmentsTotal}, ostatnia ${fmtDate(endDate(l))}${l.creditor ? `, ${l.creditor}` : ''}`;
+      state.events.push({ id: uid(), title: l.name, date: nextDue(l), amount: Number(l.installmentAmount), categoryId: '', repeat: 'monthly', paidBy: role(), split: shared ? 'half' : 'self', note, updatedAt: now() });
+    }
+    deleteRecord('liabilities', l.id);
+  }
+  commit();
+  toast('Zobowiązania zamienione na cykliczne wydarzenia');
+}
+
 // Usuwa wydatki (płatności) powiązane z wydarzeniem, razem z ich zdjęciami i produktami
 function dropLinkedExpenses(eventId) {
   for (const x of state.expenses.filter((e) => e.eventId === eventId)) {
@@ -1328,10 +1289,9 @@ function loadDemo() {
     { title: 'Prezenty świąteczne', date: `${year}-12-24`, amount: 600, categoryId: 'c-prezenty', repeat: 'none', paidBy: me, split: 'half', note: '' },
     { title: 'Wyjazd wakacyjny – zaliczka', date: addDays(t, 150), amount: 1500, categoryId: 'c-inne', repeat: 'none', paidBy: me, split: 'half', note: 'Zaliczka na domek' },
   ]);
-  add('liabilities', [
-    { name: 'Rata za telefon', creditor: 'Operator', owner: me, installmentAmount: 89.99, installmentsTotal: 24, installmentsPaid: 7, dueDay: 15, note: '' },
-    { name: 'Pożyczka na samochód', creditor: 'Bank', owner: 'half', installmentAmount: 612.5, installmentsTotal: 48, installmentsPaid: 20, dueDay: 5, note: '' },
-    { name: 'Laptop na raty', creditor: 'Sklep', owner: me, installmentAmount: 165, installmentsTotal: 12, installmentsPaid: 12, dueDay: 20, note: '' },
+  add('events', [
+    { title: 'Rata za telefon', date: day(15), amount: 89.99, categoryId: 'c-telefon', repeat: 'monthly', paidBy: me, split: 'self', note: 'Rata 8 z 24' },
+    { title: 'Pożyczka na samochód', date: day(5), amount: 612.5, categoryId: 'c-transport', repeat: 'monthly', paidBy: me, split: 'half', note: 'Rata 21 z 48' },
   ]);
   ui.month = ym; ui.cal = ym;
   commit();
@@ -1458,22 +1418,7 @@ const actions = {
     commit();
   },
 
-  addLiab: () => liabForm(),
-  editLiab: (id) => liabForm(byId(state.liabilities, id)),
-  delLiab: (id) => removeItem('liabilities', id, 'Usunąć to zobowiązanie?'),
-  payInst: (id) => {
-    const l = byId(state.liabilities, id); if (!l) return;
-    const paidMonth = l.paidThrough ? addYM(l.paidThrough, 1) : ymOf(today());
-    setField('liabilities', id, { installmentsPaid: Math.min(l.installmentsTotal, l.installmentsPaid + 1), paidThrough: paidMonth });
-    if (installmentsLeft(l) === 0) toast('🎉 Zobowiązanie spłacone w całości!');
-    commit();
-  },
-  undoInst: (id) => {
-    const l = byId(state.liabilities, id); if (!l) return;
-    setField('liabilities', id, { installmentsPaid: Math.max(0, l.installmentsPaid - 1), paidThrough: l.paidThrough ? addYM(l.paidThrough, -1) : undefined });
-    commit();
-  },
-
+  convertLiab: () => convertLiabilities(),
   syncCreate: () => syncCreate(),
   syncJoin: () => syncJoin(),
   gateMode: (_id, el) => { gate = el.dataset.mode; render(); },
@@ -1502,6 +1447,7 @@ document.addEventListener('change', (e) => {
   const t = e.target;
   const change = t.dataset?.change;
   if (change === 'setCat') { setField('expenses', t.dataset.id, { categoryId: t.value }); commit(); return; }
+  if (change === 'setEventCat') { setField('events', t.dataset.id, { categoryId: t.value }); commit(); return; }
   if (change === 'catFilter') { ui.catFilter = t.value; render(); return; }
   if (change === 'ocr') { ocrEdit(t.dataset.i, t.dataset.f, t.value); return; }
   const k = t.dataset?.name;
