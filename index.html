@@ -144,6 +144,7 @@ h3{margin:14px 0 4px}
 .ocr h3{margin:0 0 6px}
 .ocr-row{display:grid;grid-template-columns:minmax(0,1fr) 92px auto;gap:6px;align-items:center;margin:6px 0}
 .ocr-row input{padding:8px 10px}
+.ocr-raw{white-space:pre-wrap;font-size:12px;line-height:1.4;max-height:220px;overflow:auto;margin:6px 0 0}
 .items .row{padding:8px 0}
 #photoDlg{max-width:min(600px,calc(100vw - 24px))}
 .cmp{height:8px;background:var(--bar);border-radius:99px;overflow:hidden;margin-top:5px}
@@ -2052,22 +2053,40 @@ async function syncPhotos() {
 /* ===== Produkty z paragonu: odczyt tekstu ze zdjęcia (OCR w przeglądarce, bez wysyłania zdjęć) ===== */
 // Wiersz paragonu to nazwa, a na końcu cena, np. "MLEKO 3,2% 1L      3,20 A"
 const RECEIPT_SKIP = /(SUMA|RAZEM|PTU|VAT|GOT[ÓO]WK|RESZT|KART[AYĄ]|NIP|PARAGON|FISKAL|KASA|NR\b|DATA|SPRZEDA|ZWROT|RABAT|PLN\b|TEL\b|ADRES|DZI[ĘE]K|PODATEK|BRUTTO|NETTO|WYDANO|KWOTA|ZAP[ŁL]ATA|BLIK)/i;
+// Typowe pomyłki OCR w cyfrach ceny (litera czytana zamiast cyfry)
+const OCR_DIGIT = { O: '0', o: '0', Q: '0', D: '0', I: '1', l: '1', i: '1', S: '5', s: '5', B: '8', Z: '2', z: '2', G: '6' };
+function normalizeReceiptLine(raw) {
+  let s = String(raw).replace(/[|‘’`´]+/g, ' ').replace(/\s+/g, ' ').trim();
+  // spacja w środku kwoty: "144, 14" -> "144,14"
+  s = s.replace(/(\d)\s*([,.])\s*(\d)/g, '$1$2$3');
+  // litery w tokenach wyglądających jak kwota: "1O,5O" -> "10,50"
+  s = s.replace(/(?<![\p{L}])([0-9OoQDIliSsBZzG]{1,5})([,.])([0-9OoQDIliSsBZzG]{2})(?![\p{L}\d])/gu, (m, a, sep, b) => {
+    const fix = (t) => t.replace(/[OoQDIliSsBZzG]/g, (ch) => OCR_DIGIT[ch] || ch);
+    return fix(a) + sep + fix(b);
+  });
+  return s;
+}
+// Zwraca pozycje, sumę z paragonu i informację, czy suma pozycji się z nią zgadza
 function parseReceipt(text) {
-  const lines = String(text || '').split(/\r?\n/).map((l) => l.replace(/\s+/g, ' ').trim()).filter(Boolean);
+  const lines = String(text || '').split(/\r?\n/).map(normalizeReceiptLine).filter(Boolean);
   const items = [];
   let total = null;
   for (const line of lines) {
     const m = line.match(/^(.*?)[\s.:]*(-?\d{1,4}[.,]\d{2})\s*[A-Za-z*]?$/);
     if (!m) continue;
     const amount = Number(m[2].replace(',', '.'));
-    if (/(RAZEM|SUMA)/i.test(line)) { total = amount; continue; }
+    // daty i godziny to nie produkty (stawki VAT odfiltrowuje RECEIPT_SKIP)
+    if (/\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}:\d{2}\b/.test(line)) continue;
+    if (/^(RAZEM|SUMA)(\s+PLN)?\b/i.test(line) && !/(PTU|VAT)/i.test(line)) { total = amount; continue; }
     if (amount <= 0) continue; // rabaty i korekty pomijamy
     let name = m[1].replace(/[|*_=~]+/g, ' ').replace(/\s+/g, ' ').trim();
     name = name.replace(/\b\d+[.,]?\d*\s*[xX*]\s*\d+[.,]\d{2}\b/g, '').replace(/\s+/g, ' ').trim(); // "2 x 2,50" to tylko ilość
     if (name.length < 3 || /^[\d\s.,%-]+$/.test(name) || RECEIPT_SKIP.test(name)) continue;
     items.push({ name: name.slice(0, 80), amount });
   }
-  return { items, total };
+  const itemsSum = Math.round(sum(items, (i) => i.amount) * 100) / 100;
+  const mismatch = total !== null && items.length > 0 && Math.abs(itemsSum - total) > 0.01;
+  return { items, total, itemsSum, mismatch };
 }
 
 const OCR_BASE = new URL('vendor/tesseract/', location.href).href;
@@ -2099,23 +2118,101 @@ async function photoBytes(pid) {
   if (!rec) throw new Error('Zdjęcie nie jest dostępne na tym telefonie. Zsynchronizuj go.');
   return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(rec.iv) }, CK, unb64(rec.ct)));
 }
-// Zdjęcie powiększamy (do 2000 px), zamieniamy na szarość i podbijamy kontrast, żeby litery były wyraźniejsze
-async function prepareForOcr(bytes) {
+// Próg Otsu: wartość, która najlepiej rozdziela ciemny tekst od jasnego papieru
+function otsuThreshold(a) {
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < a.length; i++) hist[Math.max(0, Math.min(255, Math.round(a[i])))]++;
+  let sumAll = 0;
+  for (let t = 0; t < 256; t++) sumAll += t * hist[t];
+  let wB = 0, sumB = 0, best = -1, thr = 128;
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t];
+    if (!wB) continue;
+    const wF = a.length - wB;
+    if (!wF) break;
+    sumB += t * hist[t];
+    const diff = sumB / wB - (sumAll - sumB) / wF;
+    const between = wB * wF * diff * diff;
+    if (between > best) { best = between; thr = t; }
+  }
+  return thr;
+}
+
+// Zdjęcie pod OCR: powiększenie (do 2000 px), szarość, wyrównanie oświetlenia (cienie na papierze),
+// łagodne wygładzenie szumu i, dla mode 'bin', czarno-biały obraz progiem Otsu
+async function prepareForOcr(bytes, mode = 'gray') {
   const bmp = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
   const k = Math.min(2, 2000 / Math.max(bmp.width, bmp.height));
+  const w = Math.round(bmp.width * k), h = Math.round(bmp.height * k);
   const c = document.createElement('canvas');
-  c.width = Math.round(bmp.width * k);
-  c.height = Math.round(bmp.height * k);
+  c.width = w;
+  c.height = h;
   const g = c.getContext('2d');
-  g.drawImage(bmp, 0, 0, c.width, c.height);
-  const img = g.getImageData(0, 0, c.width, c.height);
-  const d = img.data;
-  for (let i = 0; i < d.length; i += 4) {
-    const y = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-    const v = Math.max(0, Math.min(255, (y - 128) * 1.5 + 128));
-    d[i] = d[i + 1] = d[i + 2] = v;
+  g.drawImage(bmp, 0, 0, w, h);
+  const px = g.getImageData(0, 0, w, h).data;
+  const n = w * h;
+  const y = new Float32Array(n);
+  for (let i = 0; i < n; i++) y[i] = 0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2];
+  // tło papieru: najjaśniejszy piksel w każdym kwadracie siatki (litery są ciemne), wygładzony z sąsiadami
+  const B = Math.max(16, Math.round(Math.min(w, h) / 24));
+  const gw = Math.ceil(w / B), gh = Math.ceil(h / B);
+  const grid = new Float32Array(gw * gh);
+  for (let gy = 0; gy < gh; gy++) {
+    for (let gx = 0; gx < gw; gx++) {
+      let mx = 0;
+      for (let yy = gy * B; yy < Math.min(h, (gy + 1) * B); yy++) {
+        for (let xx = gx * B; xx < Math.min(w, (gx + 1) * B); xx++) mx = Math.max(mx, y[yy * w + xx]);
+      }
+      grid[gy * gw + gx] = mx;
+    }
   }
-  g.putImageData(img, 0, 0);
+  const bg = new Float32Array(gw * gh);
+  for (let gy = 0; gy < gh; gy++) {
+    for (let gx = 0; gx < gw; gx++) {
+      let s = 0, cnt = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const ny = gy + dy, nx = gx + dx;
+          if (ny >= 0 && ny < gh && nx >= 0 && nx < gw) { s += grid[ny * gw + nx]; cnt++; }
+        }
+      }
+      bg[gy * gw + gx] = s / cnt;
+    }
+  }
+  // normalizacja: jasność piksela względem tła – cień znika, litery zostają ciemne
+  const v = new Float32Array(n);
+  for (let yy = 0; yy < h; yy++) {
+    const gy = Math.floor(yy / B);
+    for (let xx = 0; xx < w; xx++) {
+      const b = bg[gy * gw + Math.floor(xx / B)];
+      v[yy * w + xx] = Math.min(255, (y[yy * w + xx] / Math.max(b, 1)) * 255);
+    }
+  }
+  // wygładzenie szumu: średnia z sąsiedztwa 3×3
+  const s = new Float32Array(n);
+  for (let yy = 0; yy < h; yy++) {
+    for (let xx = 0; xx < w; xx++) {
+      let acc = 0, cnt = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = yy + dy;
+        if (ny < 0 || ny >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = xx + dx;
+          if (nx < 0 || nx >= w) continue;
+          acc += v[ny * w + nx]; cnt++;
+        }
+      }
+      s[yy * w + xx] = acc / cnt;
+    }
+  }
+  const out = g.createImageData(w, h);
+  const t = mode === 'bin' ? otsuThreshold(s) : 0;
+  for (let i = 0; i < n; i++) {
+    const q = mode === 'bin' ? (s[i] > t ? 255 : 0) : Math.max(0, Math.min(255, (s[i] - 128) * 1.4 + 128));
+    out.data[i * 4] = out.data[i * 4 + 1] = out.data[i * 4 + 2] = q;
+    out.data[i * 4 + 3] = 255;
+  }
+  g.putImageData(out, 0, 0);
   return new Promise((res) => c.toBlob(res, 'image/png'));
 }
 
@@ -2128,15 +2225,17 @@ async function scanPhoto(pid) {
     const worker = await getOcrWorker();
     const { data } = await worker.recognize(blob);
     const parsed = parseReceipt(data.text);
-    ocrState = { pid, rows: parsed.items, total: parsed.total, confidence: Math.round(data.confidence) };
+    ocrState = { pid, rows: parsed.items, total: parsed.total, confidence: Math.round(data.confidence), raw: data.text };
     drawOcrPanel();
   } catch (ex) {
     panel.innerHTML = `<p class="err">${esc(ex.message || 'Nie udało się odczytać zdjęcia.')}</p>`;
   }
 }
 const ocrSumHtml = () => {
-  const total = ocrState.rows.reduce((a, r) => a + (Number(r.amount) || 0), 0);
-  return `Suma produktów: <b>${money(total)}</b>${ocrState.total !== null ? ` · z paragonu: <b>${money(ocrState.total)}</b>` : ''}`;
+  const total = Math.round(ocrState.rows.reduce((a, r) => a + (Number(r.amount) || 0), 0) * 100) / 100;
+  const diff = ocrState.total !== null ? Math.round((total - ocrState.total) * 100) / 100 : 0;
+  return `Suma produktów: <b>${money(total)}</b>${ocrState.total !== null ? ` · z paragonu: <b>${money(ocrState.total)}</b>` : ''}
+    ${Math.abs(diff) > 0.009 ? ` <span class="tag warn">różnica ${money(diff)}</span>` : ''}`;
 };
 function drawOcrPanel() {
   const panel = $('#ocrPanel');
@@ -2157,6 +2256,7 @@ function drawOcrPanel() {
       <button class="primary small" data-action="ocrSave">Zapisz produkty</button>
       <button class="ghost small" data-action="ocrCancel">Anuluj</button>
     </div>
+    ${ocrState.raw ? `<details class="muted"><summary>Tekst odczytany ze zdjęcia</summary><pre class="ocr-raw">${esc(ocrState.raw.trim())}</pre></details>` : ''}
   </div>`;
 }
 function ocrEdit(i, f, val) {
@@ -2222,7 +2322,8 @@ async function scanReceiptInto(form, pend, input) {
     pend.photos.push(pid);
     const { data } = await (await getOcrWorker()).recognize(await prepareForOcr(bytes));
     const parsed = parseReceipt(data.text);
-    const total = parsed.total ?? sum(parsed.items, (i) => i.amount);
+    // kwota z paragonu (RAZEM/SUMA) ma pierwszeństwo; suma pozycji jest awaryjna
+    const total = parsed.total ?? parsed.itemsSum;
     pend.items.push(...parsed.items.map((i) => ({ name: i.name, amount: i.amount, photoId: pid })));
     if (total > 0) {
       pend.scanTotals.push(total);
@@ -2231,8 +2332,9 @@ async function scanReceiptInto(form, pend, input) {
     if (!form.elements.description.value.trim()) form.elements.description.value = 'Zakupy';
     if (!pend.catChosen && catExists('c-jedzenie')) form.elements.categoryId.value = 'c-jedzenie';
     const warn = Math.round(data.confidence) < 70 ? ' Odczyt może być niedokładny.' : '';
+    const mismatch = parsed.mismatch ? ` Suma produktów (${money(parsed.itemsSum)}) różni się od sumy z paragonu – sprawdź pozycje w „Produkty”.` : '';
     msg.textContent = total > 0
-      ? `Rozpoznano ${parsed.items.length} produktów, suma ${money(total)}.${warn} Kwotę możesz poprawić przed zapisem.`
+      ? `Rozpoznano ${parsed.items.length} produktów, suma ${money(total)}.${warn}${mismatch} Kwotę możesz poprawić przed zapisem.`
       : `Nie rozpoznano kwoty.${warn} Wpisz ją ręcznie.`;
   } catch (ex) {
     msg.textContent = ex.message || 'Nie udało się odczytać paragonu.';
