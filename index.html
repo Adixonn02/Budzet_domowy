@@ -99,6 +99,9 @@ input[type=color]{height:44px;padding:4px}
 .chip.paid{opacity:.4}
 .day.sel{background:var(--card);box-shadow:inset 0 0 0 2px var(--primary)}
 .day .more{font-size:11px}
+.scopebar{display:flex;gap:4px;background:var(--line);border-radius:12px;padding:4px;margin:8px 0}
+.scopebar button{flex:1;border:0;border-radius:9px;padding:9px 6px;background:transparent;color:var(--text);font-weight:600;cursor:pointer}
+.scopebar button.on{background:var(--card);box-shadow:0 1px 2px rgba(0,0,0,.12)}
 .kvs{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:14px;color:var(--muted);margin-top:4px}
 .kvs b{color:var(--text)}
 details.card summary{cursor:pointer;font-weight:600}
@@ -283,7 +286,10 @@ function normalize(s) {
   };
 }
 let state = defaults();
-const ui = { month: ymOf(today()), cal: ymOf(today()), catFilter: 'all', report: addYM(ymOf(today()), -1), day: null };
+// Okno: „mine” (Twoje wydatki) albo „shared” (wspólne wydatki). Wybór pamiętamy na tym telefonie.
+const readScope = () => { try { return localStorage.getItem('budzet-okno') === 'shared' ? 'shared' : 'mine'; } catch { return 'mine'; } };
+const saveScope = () => { try { localStorage.setItem('budzet-okno', ui.scope); } catch { /* bez zapisu okno wróci do „Moje wydatki” */ } };
+const ui = { month: ymOf(today()), cal: ymOf(today()), catFilter: 'all', report: addYM(ymOf(today()), -1), day: null, scope: readScope() };
 
 /* ===== Zakres danych: wspólne (z kasy) i osobiste (tylko dla właściciela) ===== */
 // W chmurze są dwa bloki: wspólny (klucz wspólny, widzi go każda osoba) i osobisty każdej osoby
@@ -360,6 +366,9 @@ async function sealDoc(st, remoteDoc, o = { sk: SK, ck: CK, who: role(), salt: v
 }
 const vaultSalt = () => readVault()?.salt;
 const emptyScope = (who) => pickScope(defaults(), who);
+// Co widać w aktualnym oknie: Twoje rzeczy albo wspólne
+const curScope = () => (ui.scope === 'shared' ? SHARED : role());
+const inCur = (coll, rec) => scopeOfRec(coll, rec) === curScope();
 
 /* ===== Szyfrowanie: hasło → klucz AES-GCM, zapisany w IndexedDB jako klucz nieeksportowalny ===== */
 const VAULT_KEY = 'budzet-vault-v1'; // sól i sprawdzenie hasła (bez samego klucza)
@@ -507,7 +516,7 @@ const catKey = (e) => (catExists(e.categoryId) ? e.categoryId : NONE.id);
 const splitLabel = (s) => s === 'half' ? 'wspólny (z kasy)' : 'mój (osobisty)';
 
 const incomeOf = (k) => sum(state.incomes.filter((i) => !k || i.owner === k), (i) => i.amount);
-const monthExpenses = (ym) => state.expenses.filter((e) => ymOf(e.date) === ym);
+const monthExpenses = (ym) => state.expenses.filter((e) => ymOf(e.date) === ym && inCur('expenses', e));
 const groupTotals = (list) => list.reduce((acc, e) => { const k = catKey(e); acc[k] = (acc[k] || 0) + Number(e.amount); return acc; }, {});
 const groupByCat = (list) => {
   const m = new Map();
@@ -528,7 +537,8 @@ const nextDue = (l) => {
 };
 const endDate = (l) => dueIn(addYM(ymOf(nextDue(l)), installmentsLeft(l) - 1), l.dueDay);
 
-const openEvents = () => state.events.filter((e) => !e.paid).sort((a, b) => a.date.localeCompare(b.date));
+const openEventsAll = () => state.events.filter((e) => !e.paid).sort((a, b) => a.date.localeCompare(b.date));
+const openEvents = () => openEventsAll().filter((e) => inCur('events', e));
 // Kategoria z limitem już obejmuje swoje koszty, więc wydarzenie w niej nie dolicza rezerwy (bez podwójnego liczenia)
 const inLimit = (e) => (Number(catInfo(e.categoryId).limit) || 0) > 0;
 // Miesięczna płatność liczy się w rezerwie tylko w miesiącu, w którym ma termin (po opłaceniu termin przechodzi dalej)
@@ -538,7 +548,7 @@ const reserveFor = (e) => {
   return Number(e.amount) / Math.max(1, monthDiff(today(), e.date));
 };
 // Rezerwa na wydarzenia danego zakresu: osobista (role()) albo wspólna (SHARED)
-const monthlyReserve = (who = role()) => sum(openEvents().filter((e) => scopeOfRec('events', e) === who && e.date >= today() && monthDiff(today(), e.date) <= 12), reserveFor);
+const monthlyReserve = (who = role()) => sum(openEventsAll().filter((e) => scopeOfRec('events', e) === who && e.date >= today() && monthDiff(today(), e.date) <= 12), reserveFor);
 
 // Wspólna kasa: wpłaty obu osób minus wspólne wydatki. Saldo liczy się od początku, a liczby miesięczne dla wybranego miesiąca.
 const kasaIn = (ym) => sum(state.transfers.filter((t) => !ym || ymOf(t.date) === ym), (t) => t.amount);
@@ -582,7 +592,7 @@ const monthNav = (ym, p) => `
     ${ym !== ymOf(today()) ? `<button class="ghost small" data-action="${p}Now">Dziś</button>` : ''}
   </div>`;
 // Cykliczne wydarzenia z kalendarza (co miesiąc, co rok) i ich wartość miesięczna
-const recurringEvents = () => state.events.filter((e) => e.repeat === 'monthly' || e.repeat === 'yearly').sort((a, b) => a.title.localeCompare(b.title, 'pl'));
+const recurringEvents = () => state.events.filter((e) => (e.repeat === 'monthly' || e.repeat === 'yearly') && inCur('events', e)).sort((a, b) => a.title.localeCompare(b.title, 'pl'));
 const monthlyOf = (e) => (e.repeat === 'monthly' ? Number(e.amount) : Number(e.amount) / 12);
 const plannedMonthly = (catId) => sum(recurringEvents().filter((e) => (catExists(e.categoryId) ? e.categoryId : NONE.id) === catId), monthlyOf);
 const catRow = (c, spent) => {
@@ -602,8 +612,8 @@ const catOptions = (selected) => `<option value="" ${catExists(selected) ? '' : 
 const kasaHTML = (ym) => `<p>Saldo kasy: <b>${money(kasaBalance())}</b></p>
   <p class="muted">W tym miesiącu: wpłaty <b>${money(kasaIn(ym))}</b> · wspólne wydatki <b>${money(kasaOut(ym))}</b></p>
   <p class="muted">Wpłaty w tym miesiącu: ${esc(nameOf('A'))} ${money(kasaInFrom('A', ym))} · ${esc(nameOf('B'))} ${money(kasaInFrom('B', ym))}</p>`;
-const transfersHTML = (ym) => {
-  const list = state.transfers.filter((t) => ymOf(t.date) === ym).sort((a, b) => b.date.localeCompare(a.date));
+const transfersHTML = (ym, from) => {
+  const list = state.transfers.filter((t) => ymOf(t.date) === ym && (!from || t.from === from)).sort((a, b) => b.date.localeCompare(a.date));
   return list.map((t) => `<div class="row">
       <div class="grow"><b>${esc(nameOf(t.from))} → wspólna kasa</b><small class="muted">${fmtDate(t.date)}${t.note ? ` · ${esc(t.note)}` : ''}</small></div>
       <div class="right"><b>${money(t.amount)}</b><div class="icons"><button class="ghost small danger" data-action="delTransfer" data-id="${t.id}">Usuń</button></div></div>
@@ -782,16 +792,34 @@ function viewReport() {
 }
 
 /* ===== Widoki ===== */
-function viewDashboard() {
+// Wykres i lista kategorii dla danej listy wydatków
+function pieCard(title, list) {
+  const total = sum(list, (e) => e.amount);
+  const groups = groupByCat(list);
+  return `<section class="card">
+    <h2>${esc(title)}</h2>
+    ${total ? `<div class="donutwrap">${donutSVG(groups, total)}
+      <ul class="legend">${groups.map((g) => `<li><i style="background:${g.color}"></i><span>${esc(g.icon)} ${esc(g.name)}</span><b>${money(g.value)}</b><small>${Math.round((g.value / total) * 100)}%</small></li>`).join('')}</ul>
+    </div>` : empty('Brak wydatków w tym miesiącu.')}
+  </section>`;
+}
+function categoryRowsCard(title, list) {
+  const map = groupTotals(list);
+  const rows = [...state.categories, ...(map[NONE.id] ? [NONE] : [])];
+  return `<section class="card">
+    <h2>${esc(title)}</h2>
+    ${rows.map((c) => catRow(c, map[c.id] || 0)).join('')}
+    <div class="total"><span>Razem</span><b>${money(sum(list, (e) => e.amount))}</b></div>
+  </section>`;
+}
+// Okno „Moje wydatki”: Twoje pieniądze, Twoje wydatki i wykres
+function viewMineDashboard() {
   const ym = ui.month, me = role();
   const income = incomeOf(), paidToKasa = kasaInFrom(me, ym);
-  const mine = monthExpenses(ym).filter((e) => scopeOfRec('expenses', e) === me);
-  const personal = sum(mine, (e) => e.amount);
-  const reserve = monthlyReserve(me), sharedReserve = monthlyReserve(SHARED);
+  const list = monthExpenses(ym);
+  const personal = sum(list, (e) => e.amount);
+  const reserve = monthlyReserve(me);
   const free = income - paidToKasa - personal - reserve;
-  const list = monthExpenses(ym), map = groupTotals(list);
-  const spent = sum(list, (e) => e.amount);
-  const rows = [...state.categories, ...(map[NONE.id] ? [NONE] : [])];
   return `
     ${upcomingCard()}
     ${reportCard()}
@@ -799,21 +827,43 @@ function viewDashboard() {
     <section class="stats">
       <div class="stat hero ${free < 0 ? 'neg' : ''}"><span>Do dyspozycji – tylko Twoje pieniądze</span><b>${money(free)}</b><small>twoje dochody − wpłaty do kasy − twoje wydatki − rezerwa na twoje wydarzenia</small></div>
       ${stat('Twoje dochody', money(income), 'prywatne – partner ich nie widzi')}
-      ${stat('Twoje wydatki', money(personal), `w tym miesiącu · wpłaty do kasy: ${money(paidToKasa)}`)}
+      ${stat('Twoje wydatki', money(personal), 'w tym miesiącu')}
+      ${stat('Wpłaty do wspólnej kasy', money(paidToKasa), 'w tym miesiącu')}
       ${stat('Rezerwa na wydarzenia', money(reserve), 'twoje wydarzenia · miesięcznie')}
-      ${stat('Wspólna kasa', money(kasaBalance()), `rezerwa wspólna: ${money(sharedReserve)}`)}
     </section>
+    ${pieCard(`Twoje wydatki – na co poszły pieniądze (${ymLabel(ym)})`, list)}
+    ${categoryRowsCard(`Twoje kategorie – ${ymLabel(ym)}`, list)}
     <section class="card">
-      <h2>Wydatki wspólne i moje – ${esc(ymLabel(ym))}</h2>
-      ${rows.map((c) => catRow(c, map[c.id] || 0)).join('')}
-      <div class="total"><span>Razem</span><b>${money(spent)}</b></div>
+      <h2>Twoje wpłaty na wspólną kasę</h2>
+      ${transfersHTML(ym, me) || empty('W tym miesiącu nic nie wpłacono na wspólną kasę.')}
+      <div class="actions"><button class="primary small" data-action="addTransfer">Wpłać na wspólną kasę</button></div>
+    </section>`;
+}
+// Okno „Wspólne wydatki”: wspólna kasa, wspólne wydatki i wykres
+function viewSharedDashboard() {
+  const ym = ui.month;
+  const list = monthExpenses(ym);
+  return `
+    ${upcomingCard()}
+    ${reportCard()}
+    ${monthNav(ym, 'month')}
+    <section class="stats">
+      <div class="stat hero ${kasaBalance() < 0 ? 'neg' : ''}"><span>Saldo wspólnej kasy</span><b>${money(kasaBalance())}</b><small>wszystkie wpłaty − wspólne wydatki</small></div>
+      ${stat('Wspólne wydatki', money(sum(list, (e) => e.amount)), 'w tym miesiącu')}
+      ${stat('Wpłaty do kasy', money(kasaIn(ym)), `${nameOf('A')}: ${money(kasaInFrom('A', ym))} · ${nameOf('B')}: ${money(kasaInFrom('B', ym))}`)}
+      ${stat('Rezerwa na wspólne wydarzenia', money(monthlyReserve(SHARED)), 'miesięcznie')}
     </section>
+    ${pieCard(`Wspólne wydatki – na co poszły pieniądze (${ymLabel(ym)})`, list)}
+    ${categoryRowsCard(`Wspólne kategorie – ${ymLabel(ym)}`, list)}
     <section class="card">
       <h2>Wspólna kasa</h2>
       ${kasaHTML(ym)}
       ${transfersHTML(ym)}
       <div class="actions"><button class="primary small" data-action="addTransfer">Wpłać na wspólną kasę</button></div>
     </section>`;
+}
+function viewDashboard() {
+  return ui.scope === 'shared' ? viewSharedDashboard() : viewMineDashboard();
 }
 
 function viewBudget() {
@@ -833,7 +883,7 @@ function viewBudget() {
     </div>`;
   return `
     ${monthNav(ym, 'month')}
-    <section class="card">
+    ${ui.scope === 'mine' ? `<section class="card">
       <div class="head"><h2>Dochody miesięczne</h2><button class="primary small" data-action="addIncome">+ Dodaj</button></div>
       ${state.incomes.length ? state.incomes.map((i) => `<div class="row">
           <div class="grow"><b>${esc(i.name)}</b><small class="muted">${esc(nameOf(i.owner))}</small></div>
@@ -842,7 +892,7 @@ function viewBudget() {
       <div class="total">
         <span>Twoje dochody razem: <b>${money(incomeOf())}</b></span>
       </div>
-    </section>
+    </section>` : ''}
     <section class="card">
       <div class="head"><h2>Kategorie i limity</h2><button class="primary small" data-action="addCat">+ Kategoria</button></div>
       ${state.categories.map((c) => `<div class="row">${catRow(c, map[c.id] || 0)}<div class="icons">${edit('editCat', c.id)}${del('delCat', c.id)}</div></div>`).join('')}
@@ -929,7 +979,7 @@ function dayRow(e) {
 }
 // Wszystkie wydarzenia wybranego dnia: można je opłacić, edytować albo dodać kolejne
 function dayPanel(iso) {
-  const evs = state.events.filter((e) => e.date === iso).sort((a, b) => Number(!!a.paid) - Number(!!b.paid) || a.title.localeCompare(b.title, 'pl'));
+  const evs = state.events.filter((e) => e.date === iso && inCur('events', e)).sort((a, b) => Number(!!a.paid) - Number(!!b.paid) || a.title.localeCompare(b.title, 'pl'));
   const toPay = sum(evs.filter((e) => !e.paid), (e) => e.amount);
   return `<section class="card">
     <div class="head"><h2>${esc(fmtDate(iso))}</h2><button class="primary small" data-action="addEventOn" data-date="${iso}">+ Wydarzenie tego dnia</button></div>
@@ -945,7 +995,7 @@ function viewCalendar() {
   const cells = Array.from({ length: offset }, () => '<div class="day out"></div>');
   for (let d = 1; d <= daysIn(ym); d++) {
     const iso = `${ym}-${pad(d)}`;
-    const evs = state.events.filter((e) => e.date === iso);
+    const evs = state.events.filter((e) => e.date === iso && inCur('events', e));
     const sel = iso === selectedDay() ? 'sel' : '';
     cells.push(`<div class="day ${iso === t ? 'today' : ''} ${sel}" data-action="pickDay" data-date="${iso}">
       <span class="dnum">${d}</span>
@@ -956,7 +1006,7 @@ function viewCalendar() {
   while (cells.length % 7) cells.push('<div class="day out"></div>');
 
   const open = openEvents();
-  const paid = state.events.filter((e) => e.paid).sort((a, b) => b.date.localeCompare(a.date));
+  const paid = state.events.filter((e) => e.paid && inCur('events', e)).sort((a, b) => b.date.localeCompare(a.date));
   const openRow = (e) => `<div class="row">
     <div class="grow"><b>${esc(e.title)}</b>
       <small class="muted">${fmtDate(e.date)} · ${inDays(e.date)} · ${esc(catInfo(e.categoryId).name)}${e.repeat === 'yearly' ? ' · co roku' : e.repeat === 'monthly' ? ' · co miesiąc' : ''}</small>
@@ -1024,6 +1074,12 @@ function viewSettings() {
     </section>`;
 }
 
+// Przełącznik okna: Moje wydatki / Wspólne wydatki
+const scopeBar = () => `<div class="scopebar" role="group" aria-label="Okno">
+  <button class="${ui.scope === 'mine' ? 'on' : ''}" aria-pressed="${ui.scope === 'mine'}" data-action="setScope" data-scope="mine">Moje wydatki</button>
+  <button class="${ui.scope === 'shared' ? 'on' : ''}" aria-pressed="${ui.scope === 'shared'}" data-action="setScope" data-scope="shared">Wspólne wydatki</button>
+</div>`;
+
 const VIEWS = { przeglad: viewDashboard, budzet: viewBudget, wykresy: viewCharts, raport: viewReport, kalendarz: viewCalendar, ustawienia: viewSettings };
 
 function render() {
@@ -1031,7 +1087,7 @@ function render() {
   const hash = location.hash.slice(1);
   const tab = VIEWS[hash] ? hash : 'przeglad';
   $('#nav').innerHTML = TABS.map(([k, l]) => `<a href="#${k}" class="${k === tab ? 'active' : ''}">${l}</a>`).join('');
-  $('#app').innerHTML = VIEWS[tab]();
+  $('#app').innerHTML = (tab === 'ustawienia' ? '' : scopeBar()) + VIEWS[tab]();
   refreshBadge();
 }
 
@@ -1137,7 +1193,7 @@ function expenseForm(item) {
   if (!item) $('#dlg').addEventListener('close', () => { if (!pend.saved) discardPending(pend); }, { once: true });
   openForm({
     title: item ? 'Edytuj wydatek' : 'Nowy wydatek',
-    values: item ?? { date: dflt, split: 'self', categoryId: state.categories[0]?.id ?? '' },
+    values: item ?? { date: dflt, split: ui.scope === 'shared' ? 'half' : 'self', categoryId: state.categories[0]?.id ?? '' },
     fields: [
       { name: 'date', label: 'Data', type: 'date', required: true },
       { name: 'amount', label: 'Kwota (zł)', type: 'number', min: 0.01, step: '0.01', required: true },
@@ -1200,7 +1256,7 @@ function expenseForm(item) {
 // Wydarzenia, które można opłacić tym wydatkiem: otwarte plus to, które ten wydatek już opłaca
 function eventOpts(item) {
   return state.events
-    .filter((e) => !e.paid || e.id === item?.eventId)
+    .filter((e) => (!e.paid || e.id === item?.eventId) && inCur('events', e))
     .sort((a, b) => a.date.localeCompare(b.date))
     .map((e) => [e.id, `${e.title} · ${fmtDate(e.date)} · ${money(e.amount)}`]);
 }
@@ -1208,7 +1264,7 @@ function eventOpts(item) {
 function eventForm(item, date) {
   openForm({
     title: item ? 'Edytuj wydarzenie' : 'Nowe wydarzenie',
-    values: item ?? { date: date || today(), split: 'self', repeat: 'none', categoryId: state.categories.find((c) => c.id === 'c-prezenty')?.id ?? state.categories[0]?.id ?? '' },
+    values: item ?? { date: date || today(), split: ui.scope === 'shared' ? 'half' : 'self', repeat: 'none', categoryId: state.categories.find((c) => c.id === 'c-prezenty')?.id ?? state.categories[0]?.id ?? '' },
     fields: [
       { name: 'title', label: 'Wydarzenie', type: 'text', placeholder: 'np. Prezent urodzinowy dla taty', required: true },
       { name: 'date', label: 'Data', type: 'date', required: true },
@@ -1426,6 +1482,7 @@ const actions = {
 
   addEvent: () => eventForm(),
   pickDay: (_id, el) => { ui.day = el.dataset.date; render(); },
+  setScope: (_id, el) => { ui.scope = el.dataset.scope === 'shared' ? 'shared' : 'mine'; saveScope(); render(); },
   addEventOn: (_id, el) => eventForm(undefined, el.dataset.date),
   editEvent: (id) => eventForm(byId(state.events, id)),
   delEvent: (id) => {
