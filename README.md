@@ -86,6 +86,13 @@ Przechowuj kopie w bezpiecznym miejscu. Nawet zaszyfrowana kopia jest bezwartoś
 
 ## Zakładki
 
+Na górze każdego ekranu są dwa okna. Wybierasz je przyciskiem:
+
+- **Moje wydatki**: Twoje dochody, Twoje wydatki, wpłaty do wspólnej kasy, „Do dyspozycji”, wykres Twoich wydatków i Twoje kategorie.
+- **Wspólne wydatki**: saldo wspólnej kasy, wspólne wydatki, wpłaty obu osób, wykres wspólnych wydatków i wspólne kategorie.
+
+Każde okno pokazuje tylko swoje wydatki i wydarzenia, także w Budżecie, Wykresach, Raporcie i Kalendarzu. Wybór okna zapamiętuje się na tym telefonie. Ustawienia są wspólne dla obu okien.
+
 - **Przegląd** (ekran startowy): karta „Najbliższe 14 dni” z wydarzeniami i sumą, kwota „Do dyspozycji”, dochody, wydatki, rezerwa na wydarzenia, wspólna kasa z wpłatami i budżet w miesiącu.
 - **Budżet**: dochody, kategorie z ikonami, kolorami i limitami oraz lista wydatków. Przy każdym wydatku możesz od razu zmienić kategorię. Filtr pokazuje np. tylko „Bez kategorii”.
 - **Cykliczne z kalendarza** (w Budżecie): każdy wydatek cykliczny (co miesiąc albo co rok) przypisujesz do kategorii. Kategoria pokazuje, ile wynosi co miesiąc (roczne dzielone przez 12).
