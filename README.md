@@ -102,6 +102,9 @@ Każde okno pokazuje tylko swoje wydatki i wydarzenia, także w Budżecie, Wykre
 
 ## Kategorie
 
+- Każde okno ma własną listę kategorii. Dodawanie, zmiana i usuwanie w jednym oknie nie zmienia drugiego.
+- **Moje wydatki**: Twoje kategorie. Każda osoba ma własne, nazwy i limity może zmieniać po swojemu, a partner ich nie widzi.
+- **Wspólne wydatki**: wspólne kategorie. Zmiany widzi partner, bo wspólne wydatki opisujecie wspólnymi kategoriami.
 - Podpowiedź kategorii: wpisując opis wydatku (np. „Lidl”), aplikacja sama wybiera kategorię na podstawie historii i słów kluczowych. Ręczny wybór nie jest nadpisywany.
 - Usunięcie kategorii nie kasuje wydatków. Trafiają do „Bez kategorii”, a w Budżecie pojawia się licznik „Do skategoryzowania”.
 
