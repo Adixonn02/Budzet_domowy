@@ -202,22 +202,22 @@ const COLLS = ['incomes','categories','expenses','events','liabilities','photos'
 const PALETTE = ['#4e79a7','#f28e2b','#e15759','#76b7b2','#59a14f','#edc948','#b07aa1','#ff9da7','#9c755f','#7f7f7f'];
 const NONE = { id: '__none', name: 'Bez kategorii', icon: '❔', color: '#9aa19d' };
 const DEFAULT_CATS = [
-  { id: 'c-czynsz', name: 'Czynsz i rachunki', icon: '🏠', color: '#4e79a7', limit: 0 },
-  { id: 'c-jedzenie', name: 'Jedzenie i chemia', icon: '🛒', color: '#59a14f', limit: 0 },
-  { id: 'c-transport', name: 'Transport', icon: '🚗', color: '#f28e2b', limit: 0 },
-  { id: 'c-telefon', name: 'Telefon i internet', icon: '📱', color: '#76b7b2', limit: 0 },
-  { id: 'c-rozrywka', name: 'Rozrywka', icon: '🎬', color: '#e15759', limit: 0 },
-  { id: 'c-prezenty', name: 'Prezenty i wydarzenia', icon: '🎁', color: '#b07aa1', limit: 0 },
-  { id: 'c-inne', name: 'Inne', icon: '📦', color: '#9c755f', limit: 0 },
+  { id: 'c-czynsz', key: 'czynsz', name: 'Czynsz i rachunki', icon: '🏠', color: '#4e79a7', limit: 0 },
+  { id: 'c-jedzenie', key: 'jedzenie', name: 'Jedzenie i chemia', icon: '🛒', color: '#59a14f', limit: 0 },
+  { id: 'c-transport', key: 'transport', name: 'Transport', icon: '🚗', color: '#f28e2b', limit: 0 },
+  { id: 'c-telefon', key: 'telefon', name: 'Telefon i internet', icon: '📱', color: '#76b7b2', limit: 0 },
+  { id: 'c-rozrywka', key: 'rozrywka', name: 'Rozrywka', icon: '🎬', color: '#e15759', limit: 0 },
+  { id: 'c-prezenty', key: 'prezenty', name: 'Prezenty i wydarzenia', icon: '🎁', color: '#b07aa1', limit: 0 },
+  { id: 'c-inne', key: 'inne', name: 'Inne', icon: '📦', color: '#9c755f', limit: 0 },
 ];
 // Słowa kluczowe do podpowiadania kategorii, zanim powstanie historia wydatków
 const KEYWORDS = [
-  ['c-jedzenie', ['lidl','biedronka','żabka','kaufland','carrefour','zakupy','restauracja','pizza','kawa','obiad']],
-  ['c-transport', ['paliwo','orlen','shell','bilet','mpk','uber','taxi','parking']],
-  ['c-telefon', ['internet','telefon','orange','t-mobile','abonament']],
-  ['c-rozrywka', ['kino','netflix','spotify','bilety']],
-  ['c-czynsz', ['czynsz','prąd','gaz','woda','media','wspólnota']],
-  ['c-prezenty', ['prezent','urodziny','kwiaty','święta']],
+  ['jedzenie', ['lidl','biedronka','żabka','kaufland','carrefour','zakupy','restauracja','pizza','kawa','obiad']],
+  ['transport', ['paliwo','orlen','shell','bilet','mpk','uber','taxi','parking']],
+  ['telefon', ['internet','telefon','orange','t-mobile','abonament']],
+  ['rozrywka', ['kino','netflix','spotify','bilety']],
+  ['czynsz', ['czynsz','prąd','gaz','woda','media','wspólnota']],
+  ['prezenty', ['prezent','urodziny','kwiaty','święta']],
 ];
 
 /* ===== Pomocnicze ===== */
@@ -306,7 +306,8 @@ const clone = (x) => JSON.parse(JSON.stringify(x));
 
 // Zakres rekordu: 'shared' (widzi partner) albo 'A'/'B' (tylko właściciel)
 function scopeOfRec(coll, rec, st = state) {
-  if (coll === 'categories' || coll === 'transfers') return SHARED;
+  if (coll === 'transfers') return SHARED;
+  if (coll === 'categories') return rec.scope || SHARED; // okno „Wspólne” albo Twoje kategorie
   if (coll === 'incomes' || coll === 'liabilities') {
     if (rec.owner === 'half') return SHARED;
     return isPerson(rec.owner) ? rec.owner : role();
@@ -369,6 +370,38 @@ const emptyScope = (who) => pickScope(defaults(), who);
 // Co widać w aktualnym oknie: Twoje rzeczy albo wspólne
 const curScope = () => (ui.scope === 'shared' ? SHARED : role());
 const inCur = (coll, rec) => scopeOfRec(coll, rec) === curScope();
+// Kategorie okna „Moje wydatki” są osobne dla każdej osoby. Domyślne mają stałe id (np. pA-jedzenie),
+// więc to samo konto na dwóch telefonach łączy się bez duplikatów. Usunięta przez Ciebie nie wraca.
+function ensurePersonalCats() {
+  if (!ready || !LOCAL.role) return;
+  const me = role(), t = now();
+  let changed = false;
+  for (const d of DEFAULT_CATS) {
+    const id = `p${me}-${d.key}`;
+    if (byId(state.categories, id) || state.tombstones.some((x) => x.c === 'categories' && x.id === id)) continue;
+    state.categories.push({ id, key: d.key, name: d.name, icon: d.icon, color: d.color, limit: 0, scope: me, updatedAt: t + 1 });
+    changed = true;
+  }
+  // Wydatki i wydarzenia osobiste, które wskazują kategorię wspólną (sprzed podziału), dostają Twoją kopię tej kategorii
+  for (const coll of ['expenses', 'events']) {
+    for (const rec of state[coll]) {
+      if (!rec.categoryId || scopeOfRec(coll, rec) !== me) continue;
+      const cat = byId(state.categories, rec.categoryId);
+      if (!cat || scopeOfRec('categories', cat) === me) continue;
+      const key = catKeyOf(cat);
+      const twinId = `p${me}-${cat.id}`;
+      let twin = (key && state.categories.find((c) => scopeOfRec('categories', c) === me && catKeyOf(c) === key)) || byId(state.categories, twinId);
+      if (!twin) {
+        twin = { id: twinId, key, name: cat.name, icon: cat.icon, color: cat.color, limit: cat.limit || 0, scope: me, updatedAt: t + 1 };
+        state.categories.push(twin);
+      }
+      rec.categoryId = twin.id;
+      rec.updatedAt = t;
+      changed = true;
+    }
+  }
+  if (changed) { save(); scheduleSync(); }
+}
 
 /* ===== Szyfrowanie: hasło → klucz AES-GCM, zapisany w IndexedDB jako klucz nieeksportowalny ===== */
 const VAULT_KEY = 'budzet-vault-v1'; // sól i sprawdzenie hasła (bez samego klucza)
@@ -501,10 +534,13 @@ function mergeDocs(a, b) {
 function wipe() {
   const at = now();
   for (const c of ['incomes', 'expenses', 'events', 'liabilities', 'photos', 'items', 'transfers']) for (const it of state[c]) state.tombstones.push({ c, id: it.id, at, o: it.scope || SHARED });
-  for (const c of state.categories) state.tombstones.push({ c: 'categories', id: c.id, at, o: SHARED });
+  for (const c of state.categories) state.tombstones.push({ c: 'categories', id: c.id, at, o: c.scope || SHARED });
   const d = defaults();
   state.incomes = []; state.expenses = []; state.events = []; state.liabilities = []; state.photos = []; state.items = []; state.transfers = [];
-  state.categories = d.categories.map((c) => ({ ...c, updatedAt: at + 1 }));
+  state.categories = [
+    ...d.categories.map((c) => ({ ...c, updatedAt: at + 1 })),
+    ...DEFAULT_CATS.map((c) => ({ ...c, id: `p${role()}-${c.key}`, scope: role(), limit: 0, updatedAt: at + 1 })),
+  ];
   state.names = d.names; state.namesAt = at + 1;
 }
 
@@ -512,6 +548,13 @@ function wipe() {
 const nameOf = (k) => k === 'half' ? 'wspólne' : (state.names[k] ?? '—');
 const catExists = (id) => state.categories.some((c) => c.id === id);
 const catInfo = (id) => state.categories.find((c) => c.id === id) || NONE;
+// Klucz (np. „jedzenie”) rozpoznaje tę samą kategorię w obu oknach, nawet gdy ma inne id
+const catKeyOf = (c) => c.key || (DEFAULT_CATS.find((d) => d.id === c.id) || {}).key || '';
+const catsInWindow = () => state.categories.filter((c) => inCur('categories', c));
+const catIdByKey = (key, who) => {
+  if (!key) return '';
+  return (state.categories.find((c) => catKeyOf(c) === key && scopeOfRec('categories', c) === who) || {}).id || '';
+};
 const catKey = (e) => (catExists(e.categoryId) ? e.categoryId : NONE.id);
 const splitLabel = (s) => s === 'half' ? 'wspólny (z kasy)' : 'mój (osobisty)';
 
@@ -563,15 +606,16 @@ function suggestCategory(text) {
   const lower = String(text || '').toLowerCase();
   const score = {};
   for (const e of state.expenses) {
-    if (!catExists(e.categoryId)) continue;
+    if (!catExists(e.categoryId) || !inCur('expenses', e)) continue;
     const known = new Set(tokens(e.description));
     const hits = words.filter((w) => known.has(w)).length;
     if (hits) score[e.categoryId] = (score[e.categoryId] || 0) + hits * 2;
   }
-  for (const [catId, kws] of KEYWORDS) {
-    if (!catExists(catId)) continue;
+  for (const [key, kws] of KEYWORDS) {
+    const cat = catsInWindow().find((c) => catKeyOf(c) === key);
+    if (!cat) continue;
     const hits = kws.filter((k) => lower.includes(k)).length;
-    if (hits) score[catId] = (score[catId] || 0) + hits;
+    if (hits) score[cat.id] = (score[cat.id] || 0) + hits;
   }
   const best = Object.entries(score).sort((a, b) => b[1] - a[1])[0];
   return best ? best[0] : null;
@@ -608,7 +652,7 @@ const catRow = (c, spent) => {
   </div>`;
 };
 const catOptions = (selected) => `<option value="" ${catExists(selected) ? '' : 'selected'}>❔ Bez kategorii</option>` +
-  state.categories.map((c) => `<option value="${esc(c.id)}" ${c.id === selected ? 'selected' : ''}>${esc(c.icon)} ${esc(c.name)}</option>`).join('');
+  catsInWindow().map((c) => `<option value="${esc(c.id)}" ${c.id === selected ? 'selected' : ''}>${esc(c.icon)} ${esc(c.name)}</option>`).join('');
 const kasaHTML = (ym) => `<p>Saldo kasy: <b>${money(kasaBalance())}</b></p>
   <p class="muted">W tym miesiącu: wpłaty <b>${money(kasaIn(ym))}</b> · wspólne wydatki <b>${money(kasaOut(ym))}</b></p>
   <p class="muted">Wpłaty w tym miesiącu: ${esc(nameOf('A'))} ${money(kasaInFrom('A', ym))} · ${esc(nameOf('B'))} ${money(kasaInFrom('B', ym))}</p>`;
@@ -805,7 +849,7 @@ function pieCard(title, list) {
 }
 function categoryRowsCard(title, list) {
   const map = groupTotals(list);
-  const rows = [...state.categories, ...(map[NONE.id] ? [NONE] : [])];
+  const rows = [...catsInWindow(), ...(map[NONE.id] ? [NONE] : [])];
   return `<section class="card">
     <h2>${esc(title)}</h2>
     ${rows.map((c) => catRow(c, map[c.id] || 0)).join('')}
@@ -895,8 +939,8 @@ function viewBudget() {
     </section>` : ''}
     <section class="card">
       <div class="head"><h2>Kategorie i limity</h2><button class="primary small" data-action="addCat">+ Kategoria</button></div>
-      ${state.categories.map((c) => `<div class="row">${catRow(c, map[c.id] || 0)}<div class="icons">${edit('editCat', c.id)}${del('delCat', c.id)}</div></div>`).join('')}
-      <p class="muted">Limit 0 = brak limitu. Usunięcie kategorii nie kasuje wydatków – trafiają do „Bez kategorii”.</p>
+      ${catsInWindow().map((c) => `<div class="row">${catRow(c, map[c.id] || 0)}<div class="icons">${edit('editCat', c.id)}${del('delCat', c.id)}</div></div>`).join('')}
+      <p class="muted">${ui.scope === 'shared' ? 'Wspólne kategorie: zmiany widzi partner.' : 'Twoje kategorie: zmiany widzisz tylko Ty.'} Limit 0 = brak limitu. Usunięcie kategorii nie kasuje wydatków – trafiają do „Bez kategorii”.</p>
     </section>
     <section class="card">
       <div class="head"><h2>Cykliczne z kalendarza</h2></div>
@@ -912,7 +956,7 @@ function viewBudget() {
         <select data-change="catFilter" aria-label="Filtr według kategorii">
           <option value="all" ${ui.catFilter === 'all' ? 'selected' : ''}>Wszystkie kategorie</option>
           <option value="${NONE.id}" ${ui.catFilter === NONE.id ? 'selected' : ''}>❔ Bez kategorii</option>
-          ${state.categories.map((c) => `<option value="${esc(c.id)}" ${ui.catFilter === c.id ? 'selected' : ''}>${esc(c.icon)} ${esc(c.name)}</option>`).join('')}
+          ${catsInWindow().map((c) => `<option value="${esc(c.id)}" ${ui.catFilter === c.id ? 'selected' : ''}>${esc(c.icon)} ${esc(c.name)}</option>`).join('')}
         </select>
         ${todo ? `<span class="tag warn">Do skategoryzowania: ${todo}</span>` : '<span class="muted">Wszystkie wydatki mają kategorię ✔</span>'}
       </div>
@@ -927,14 +971,14 @@ function viewCharts() {
   const total = sum(list, (e) => e.amount);
   const groups = groupByCat(list);
   const map = groupTotals(list);
-  const cats = [...state.categories, NONE];
+  const cats = [...catsInWindow(), NONE];
   const monthData = lastMonths(ym, 6).map((m) => ({
     label: shortMonth(m),
     total: sum(monthExpenses(m), (e) => e.amount),
     parts: groupTotals(monthExpenses(m)),
   }));
   const hasHistory = monthData.some((m) => m.total > 0);
-  const gmax = Math.max(1, ...state.categories.flatMap((c) => [c.limit || 0, map[c.id] || 0]));
+  const gmax = Math.max(1, ...catsInWindow().flatMap((c) => [c.limit || 0, map[c.id] || 0]));
   return `
     ${monthNav(ym, 'month')}
     <section class="card">
@@ -945,7 +989,7 @@ function viewCharts() {
     </section>
     <section class="card">
       <h2>Wydano a limity</h2>
-      ${state.categories.map((c) => {
+      ${catsInWindow().map((c) => {
         const spent = map[c.id] || 0, limit = c.limit || 0;
         return `<div class="hb">
           <div class="rowline"><span><i class="dot" style="background:${c.color}"></i>${esc(c.icon)} ${esc(c.name)}</span>
@@ -1084,6 +1128,7 @@ const VIEWS = { przeglad: viewDashboard, budzet: viewBudget, wykresy: viewCharts
 
 function render() {
   if (!ready || gate === 'upgrade') { renderGate(); return; }
+  ensurePersonalCats();
   const hash = location.hash.slice(1);
   const tab = VIEWS[hash] ? hash : 'przeglad';
   $('#nav').innerHTML = TABS.map(([k, l]) => `<a href="#${k}" class="${k === tab ? 'active' : ''}">${l}</a>`).join('');
@@ -1137,7 +1182,7 @@ $('#dlgForm').addEventListener('submit', (e) => {
   commit();
 });
 
-const catOpts = () => state.categories.map((c) => [c.id, `${c.icon} ${c.name}`]);
+const catOpts = () => catsInWindow().map((c) => [c.id, `${c.icon} ${c.name}`]);
 // Na tym telefonie można dodać tylko własne pieniądze albo wspólną kasę (partner ma swoje na swoim telefonie)
 const splitOpts = [['self', 'Mój – z mojego budżetu'], ['half', 'Wspólny – z wspólnej kasy']];
 const repeatOpts = [['none', 'Jednorazowe'], ['monthly', 'Co miesiąc (np. abonament, czynsz)'], ['yearly', 'Co roku (np. urodziny)']];
@@ -1181,7 +1226,7 @@ function catForm(item) {
       { name: 'color', label: 'Kolor na wykresach', type: 'color', required: true },
       { name: 'limit', label: 'Miesięczny limit (zł) – 0 = bez limitu', type: 'number', min: 0, step: '0.01', required: true },
     ],
-    onSave: (v) => saveItem('categories', item, v),
+    onSave: (v) => saveItem('categories', item, item ? v : { ...v, scope: curScope() }),
   });
 }
 
@@ -1193,7 +1238,7 @@ function expenseForm(item) {
   if (!item) $('#dlg').addEventListener('close', () => { if (!pend.saved) discardPending(pend); }, { once: true });
   openForm({
     title: item ? 'Edytuj wydatek' : 'Nowy wydatek',
-    values: item ?? { date: dflt, split: ui.scope === 'shared' ? 'half' : 'self', categoryId: state.categories[0]?.id ?? '' },
+    values: item ?? { date: dflt, split: ui.scope === 'shared' ? 'half' : 'self', categoryId: catsInWindow()[0]?.id ?? '' },
     fields: [
       { name: 'date', label: 'Data', type: 'date', required: true },
       { name: 'amount', label: 'Kwota (zł)', type: 'number', min: 0.01, step: '0.01', required: true },
@@ -1264,7 +1309,7 @@ function eventOpts(item) {
 function eventForm(item, date) {
   openForm({
     title: item ? 'Edytuj wydarzenie' : 'Nowe wydarzenie',
-    values: item ?? { date: date || today(), split: ui.scope === 'shared' ? 'half' : 'self', repeat: 'none', categoryId: state.categories.find((c) => c.id === 'c-prezenty')?.id ?? state.categories[0]?.id ?? '' },
+    values: item ?? { date: date || today(), split: ui.scope === 'shared' ? 'half' : 'self', repeat: 'none', categoryId: catsInWindow().find((c) => catKeyOf(c) === 'prezenty')?.id ?? catsInWindow()[0]?.id ?? '' },
     fields: [
       { name: 'title', label: 'Wydarzenie', type: 'text', placeholder: 'np. Prezent urodzinowy dla taty', required: true },
       { name: 'date', label: 'Data', type: 'date', required: true },
@@ -1350,36 +1395,42 @@ function loadDemo() {
   const t = today(), ym = ymOf(t), year = t.slice(0, 4), at = now();
   const day = (n) => `${ym}-${pad(n)}`;
   const past = (k, n) => `${addYM(ym, -k)}-${pad(n)}`;
-  const limits = { 'c-czynsz': 2400, 'c-jedzenie': 1300, 'c-transport': 400, 'c-telefon': 150, 'c-rozrywka': 350, 'c-prezenty': 300, 'c-inne': 200 };
-  state.categories.forEach((c) => { c.limit = limits[c.id] ?? 0; c.updatedAt = at + 2; });
-  const add = (coll, arr) => arr.forEach((x) => state[coll].push({ id: uid(), updatedAt: at, ...x }));
+  const limits = { czynsz: 2400, jedzenie: 1300, transport: 400, telefon: 150, rozrywka: 350, prezenty: 300, inne: 200 };
+  state.categories.forEach((c) => { c.limit = limits[catKeyOf(c)] ?? 0; c.updatedAt = at + 2; });
+  const add = (coll, arr) => arr.forEach((x) => {
+    const { catKey, ...rest } = x;
+    const rec = { id: uid(), updatedAt: at, ...rest };
+    // kategoria z tego samego okna co wydatek: wspólny → wspólne kategorie, osobisty → Twoje
+    if (catKey !== undefined) rec.categoryId = catIdByKey(catKey, rec.split === 'half' ? SHARED : me);
+    state[coll].push(rec);
+  });
   add('incomes', [
     { owner: me, name: 'Wypłata', amount: 6500 },
     { owner: me, name: 'Dodatkowe zlecenia', amount: 800 },
   ]);
   const exp = [
-    { date: day(2), amount: 2400, categoryId: 'c-czynsz', description: 'Czynsz', paidBy: me, split: 'half' },
-    { date: day(3), amount: 312.4, categoryId: 'c-jedzenie', description: 'Zakupy tygodniowe', paidBy: me, split: 'half' },
-    { date: day(5), amount: 89.99, categoryId: 'c-telefon', description: 'Internet', paidBy: me, split: 'half' },
-    { date: day(6), amount: 120, categoryId: 'c-transport', description: 'Paliwo', paidBy: me, split: 'self' },
-    { date: day(9), amount: 45, categoryId: '', description: 'Różne drobiazgi', paidBy: me, split: 'self' },
-    { date: day(10), amount: 74, categoryId: 'c-rozrywka', description: 'Kino', paidBy: me, split: 'half' },
+    { date: day(2), amount: 2400, catKey: 'czynsz', description: 'Czynsz', paidBy: me, split: 'half' },
+    { date: day(3), amount: 312.4, catKey: 'jedzenie', description: 'Zakupy tygodniowe', paidBy: me, split: 'half' },
+    { date: day(5), amount: 89.99, catKey: 'telefon', description: 'Internet', paidBy: me, split: 'half' },
+    { date: day(6), amount: 120, catKey: 'transport', description: 'Paliwo', paidBy: me, split: 'self' },
+    { date: day(9), amount: 45, catKey: '', description: 'Różne drobiazgi', paidBy: me, split: 'self' },
+    { date: day(10), amount: 74, catKey: 'rozrywka', description: 'Kino', paidBy: me, split: 'half' },
   ];
   // Historia z poprzednich miesięcy, żeby wykres trendu miał co pokazać
   for (let k = 1; k <= 3; k++) {
-    exp.push({ date: past(k, 2), amount: 2400, categoryId: 'c-czynsz', description: 'Czynsz', paidBy: me, split: 'half' });
-    exp.push({ date: past(k, 4), amount: 980 + k * 40, categoryId: 'c-jedzenie', description: 'Zakupy tygodniowe', paidBy: me, split: 'half' });
-    exp.push({ date: past(k, 12), amount: 260 - k * 20, categoryId: 'c-transport', description: 'Paliwo', paidBy: me, split: 'self' });
+    exp.push({ date: past(k, 2), amount: 2400, catKey: 'czynsz', description: 'Czynsz', paidBy: me, split: 'half' });
+    exp.push({ date: past(k, 4), amount: 980 + k * 40, catKey: 'jedzenie', description: 'Zakupy tygodniowe', paidBy: me, split: 'half' });
+    exp.push({ date: past(k, 12), amount: 260 - k * 20, catKey: 'transport', description: 'Paliwo', paidBy: me, split: 'self' });
   }
   add('expenses', exp);
   add('events', [
-    { title: 'Urodziny mamy', date: addDays(t, 12), amount: 250, categoryId: 'c-prezenty', repeat: 'yearly', paidBy: me, split: 'half', note: '' },
-    { title: 'Prezenty świąteczne', date: `${year}-12-24`, amount: 600, categoryId: 'c-prezenty', repeat: 'none', paidBy: me, split: 'half', note: '' },
-    { title: 'Wyjazd wakacyjny – zaliczka', date: addDays(t, 150), amount: 1500, categoryId: 'c-inne', repeat: 'none', paidBy: me, split: 'half', note: 'Zaliczka na domek' },
+    { title: 'Urodziny mamy', date: addDays(t, 12), amount: 250, catKey: 'prezenty', repeat: 'yearly', paidBy: me, split: 'half', note: '' },
+    { title: 'Prezenty świąteczne', date: `${year}-12-24`, amount: 600, catKey: 'prezenty', repeat: 'none', paidBy: me, split: 'half', note: '' },
+    { title: 'Wyjazd wakacyjny – zaliczka', date: addDays(t, 150), amount: 1500, catKey: 'inne', repeat: 'none', paidBy: me, split: 'half', note: 'Zaliczka na domek' },
   ]);
   add('events', [
-    { title: 'Rata za telefon', date: day(15), amount: 89.99, categoryId: 'c-telefon', repeat: 'monthly', paidBy: me, split: 'self', note: 'Rata 8 z 24' },
-    { title: 'Pożyczka na samochód', date: day(5), amount: 612.5, categoryId: 'c-transport', repeat: 'monthly', paidBy: me, split: 'half', note: 'Rata 21 z 48' },
+    { title: 'Rata za telefon', date: day(15), amount: 89.99, catKey: 'telefon', repeat: 'monthly', paidBy: me, split: 'self', note: 'Rata 8 z 24' },
+    { title: 'Pożyczka na samochód', date: day(5), amount: 612.5, catKey: 'transport', repeat: 'monthly', paidBy: me, split: 'half', note: 'Rata 21 z 48' },
   ]);
   ui.month = ym; ui.cal = ym;
   commit();
@@ -1482,7 +1533,7 @@ const actions = {
 
   addEvent: () => eventForm(),
   pickDay: (_id, el) => { ui.day = el.dataset.date; render(); },
-  setScope: (_id, el) => { ui.scope = el.dataset.scope === 'shared' ? 'shared' : 'mine'; saveScope(); render(); },
+  setScope: (_id, el) => { ui.scope = el.dataset.scope === 'shared' ? 'shared' : 'mine'; ui.catFilter = 'all'; saveScope(); render(); },
   addEventOn: (_id, el) => eventForm(undefined, el.dataset.date),
   editEvent: (id) => eventForm(byId(state.events, id)),
   delEvent: (id) => {
@@ -2603,7 +2654,8 @@ async function scanReceiptInto(form, pend, input) {
       form.elements.amount.value = sum(pend.scanTotals, (x) => x).toFixed(2);
     }
     if (!form.elements.description.value.trim()) form.elements.description.value = 'Zakupy';
-    if (!pend.catChosen && catExists('c-jedzenie')) form.elements.categoryId.value = 'c-jedzenie';
+    const food = catsInWindow().find((c) => catKeyOf(c) === 'jedzenie');
+    if (!pend.catChosen && food) form.elements.categoryId.value = food.id;
     const warn = Math.round(data.confidence) < 70 ? ' Odczyt może być niedokładny.' : '';
     const mismatch = parsed.mismatch ? ` Suma produktów (${money(parsed.itemsSum)}) różni się od sumy z paragonu – sprawdź pozycje w „Produkty”.` : '';
     msg.textContent = total > 0
